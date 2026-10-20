@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Include authenticated early RTX padding in TWCC feedback and ingress loss accounting #1086
   * Reduce RTX receive memory use with a 128-position sequence window #1089
   * Prevent accumulated rounding error in TWCC receive timing #1071
   * Without BWE, keep transport-wide feedback records for an estimator of the application (`RtcConfig::set_twcc_feedback_capacity`, `Bwe::poll_feedback`), let it tag probe clusters (`Bwe::set_probe_cluster`) and pad a stream (`StreamTx::request_padding`)
