@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Find the first TWCC send record of a feedback report by binary search #1116
   * Include authenticated early RTX padding in TWCC feedback and ingress loss accounting #1086
   * Reduce RTX receive memory use with a 128-position sequence window #1089
   * Prevent accumulated rounding error in TWCC receive timing #1071
