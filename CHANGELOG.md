@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Ignore TWCC sequence numbers that wrap back before 0 instead of overflowing #1152
   * Read TWCC deltas after a run of large deltas from the right offset #1144
   * Skip zero-length TWCC run chunks instead of panicking #1143
   * Find the first TWCC send record of a feedback report by binary search #1116
