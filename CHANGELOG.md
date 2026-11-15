@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Read TWCC deltas after a run of large deltas from the right offset #1144
   * Skip zero-length TWCC run chunks instead of panicking #1143
   * Find the first TWCC send record of a feedback report by binary search #1116
   * Include authenticated early RTX padding in TWCC feedback and ingress loss accounting #1086
