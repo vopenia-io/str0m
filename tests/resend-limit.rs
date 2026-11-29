@@ -15,6 +15,7 @@ use common::{Peer, connect_l_r_with_rtc, init_crypto_default, init_log, progress
 /// a resend can come back over a 120 ms round trip.
 fn sends_through_loss(
     limit: Option<ResendLimit>,
+    latency: Duration,
 ) -> Result<BTreeMap<u16, Vec<Duration>>, RtcError> {
     init_log();
     init_crypto_default();
@@ -52,7 +53,6 @@ fn sends_through_loss(
     let pt = params.pt();
     let rtx_pt = params.resend().expect("an RTX payload type");
 
-    let latency = Duration::from_millis(60);
     let lossy = || {
         NetemConfig::new()
             .latency(latency)
@@ -138,7 +138,7 @@ fn most_resends(sends: &BTreeMap<u16, Vec<Duration>>) -> usize {
 /// could come back is answered again.
 #[test]
 pub fn without_a_limit_every_nack_is_answered() -> Result<(), RtcError> {
-    let sends = sends_through_loss(None)?;
+    let sends = sends_through_loss(None, Duration::from_millis(60))?;
     let resent = sends.values().filter(|s| s.len() > 1).count();
     println!(
         "resent {resent} packets, at most {} times",
@@ -152,7 +152,7 @@ pub fn without_a_limit_every_nack_is_answered() -> Result<(), RtcError> {
 /// min(100 ms, 2 × RTT) after its last send, and every packet still repaired.
 #[test]
 pub fn a_limited_packet_is_resent_three_times_at_most_and_spaced() -> Result<(), RtcError> {
-    let sends = sends_through_loss(Some(ResendLimit::LIVEKIT))?;
+    let sends = sends_through_loss(Some(ResendLimit::LIVEKIT), Duration::from_millis(60))?;
     let resent = sends.values().filter(|s| s.len() > 1).count();
     println!(
         "resent {resent} packets, at most {} times",
@@ -171,5 +171,36 @@ pub fn a_limited_packet_is_resent_three_times_at_most_and_spaced() -> Result<(),
             );
         }
     }
+    Ok(())
+}
+
+/// Over a short round trip (5 ms each way), resends are spaced by twice the
+/// RTT, not the limit's 100 ms: once a receiver report gave the RTT, it
+/// holds, even through reports that cannot give one (those of the RTX
+/// SSRC, those before a sender report). Else every repair waits 100 ms
+/// after the first send, which a receiver on a LAN sees as a freeze.
+#[test]
+pub fn a_short_round_trip_spaces_resends_by_it() -> Result<(), RtcError> {
+    let sends = sends_through_loss(Some(ResendLimit::LIVEKIT), Duration::from_millis(5))?;
+    // Packets first sent once the RTT is known (sender reports every second).
+    let mut first_resend: Vec<Duration> = sends
+        .values()
+        .filter(|at| {
+            at.first()
+                .is_some_and(|first| *first > Duration::from_secs(3))
+        })
+        .filter_map(|at| Some(at.get(1)?.saturating_sub(*at.first()?)))
+        .collect();
+    first_resend.sort();
+    println!("first resends after {first_resend:?}");
+    assert!(!first_resend.is_empty(), "no packet was resent");
+    let slowest = first_resend.last().copied().unwrap_or_default();
+    // Twice the RTT is 20 ms; this client NACKs on 33 ms ticks, so first
+    // resends come 30 to 70 ms after the first send. Never the 100 ms of
+    // the limit.
+    assert!(
+        slowest < Duration::from_millis(100),
+        "a first resend came {slowest:?} after the first send"
+    );
     Ok(())
 }

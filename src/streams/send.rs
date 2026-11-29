@@ -184,6 +184,11 @@ pub struct StreamTx {
     /// The limit on resends of one packet, none by default.
     resend_limit: Option<ResendLimit>,
 
+    /// The last round trip a reception report of the main SSRC gave. A
+    /// report that cannot give one (no sender report seen, or the RTX
+    /// SSRC's, which Chrome sends in the same packet) leaves it.
+    resend_rtt: Option<Duration>,
+
     /// Last time we produced a SR.
     last_sender_report: Instant,
 
@@ -375,6 +380,7 @@ impl StreamTx {
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
+            resend_rtt: None,
             last_sender_report: already_happened(),
             active: false,
             pending_request_keyframe: None,
@@ -477,6 +483,11 @@ impl StreamTx {
             self.stats.bytes_retransmitted = None;
         }
         self.rtx_ratio_cap = rtx_ratio_cap;
+    }
+
+    /// The round trip that spaces resends under the [`ResendLimit`].
+    pub(crate) fn resend_rtt(&self) -> Option<Duration> {
+        self.resend_rtt
     }
 
     /// Limit how often one packet is resent on NACK, see [`ResendLimit`].
@@ -1039,7 +1050,11 @@ impl StreamTx {
                     self.remote_acked_ssrc = true;
                 }
 
-                self.stats.update_with_rr(now, self.last_sent_seq_no, r)
+                let main = r.ssrc == self.ssrc;
+                self.stats.update_with_rr(now, self.last_sent_seq_no, r);
+                if main && let Some(rtt) = self.stats.rtt() {
+                    self.resend_rtt = Some(rtt);
+                }
             }
             Nack(_, list) => {
                 self.stats.increase_nacks();
@@ -1073,7 +1088,7 @@ impl StreamTx {
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
         // Schedule all resends. They will be handled on next poll_packet
-        let rtt = self.stats.rtt();
+        let rtt = self.resend_rtt();
         for seq_no in iter {
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
                 // Packet was not available in RTX cache, it has probably expired.
@@ -1431,6 +1446,72 @@ struct Resend {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// A reception report naming `ssrc`, whose sender report time and
+    /// delay since give `rtt` at `now`; none when `rtt` is `None` (LSR and
+    /// DLSR at zero: no sender report seen, as for an RTX SSRC).
+    fn reception_report(now: Instant, ssrc: Ssrc, rtt: Option<Duration>) -> RtcpFb {
+        use crate::rtp::rtcp::ReceptionReport;
+        use crate::util::InstantExt;
+        let (last_sr_time, last_sr_delay) = match rtt {
+            None => (0, 0),
+            Some(rtt) => {
+                let ntp = now.to_ntp_duration();
+                let fract = ((ntp.subsec_nanos() as u64 * u32::MAX as u64) / 1_000_000_000) as u32;
+                let middle = ((ntp.as_secs() as u32) << 16) | (fract >> 16);
+                let rtt_units = (rtt.as_secs_f64() * 65536.0) as u32;
+                (middle - 1 - rtt_units, 1)
+            }
+        };
+        RtcpFb::ReceptionReport(ReceptionReport {
+            ssrc,
+            fraction_lost: 0,
+            packets_lost: 0,
+            max_seq: 0,
+            jitter: 0,
+            last_sr_time,
+            last_sr_delay,
+        })
+    }
+
+    /// Chrome reports the RTX SSRC too, with no sender report to time it
+    /// (P1-26): the round trip the main SSRC gave must hold, or resends
+    /// fall back to the limit's 100 ms over a LAN.
+    #[test]
+    fn a_report_without_a_round_trip_keeps_the_one_known() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        assert_eq!(stream.resend_rtt(), None);
+        stream.handle_rtcp(
+            now,
+            reception_report(now, 42.into(), Some(Duration::from_millis(20))),
+        );
+        let rtt = stream
+            .resend_rtt()
+            .expect("the main SSRC's report gives a round trip");
+        assert!(
+            rtt >= Duration::from_millis(19) && rtt <= Duration::from_millis(21),
+            "{rtt:?}"
+        );
+        // The RTX SSRC's report, in the same compound packet as Chrome sends.
+        stream.handle_rtcp(now, reception_report(now, 44.into(), None));
+        assert_eq!(stream.resend_rtt(), Some(rtt));
+        // A report of the main SSRC that cannot time a round trip.
+        stream.handle_rtcp(now, reception_report(now, 42.into(), None));
+        assert_eq!(stream.resend_rtt(), Some(rtt));
+        // A report of the RTX SSRC never sets it, even with a value.
+        stream.handle_rtcp(
+            now,
+            reception_report(now, 44.into(), Some(Duration::from_millis(400))),
+        );
+        assert_eq!(stream.resend_rtt(), Some(rtt));
+    }
 
     #[test]
     fn stream_lookup_by_midrid_follows_removals() {
