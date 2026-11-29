@@ -156,6 +156,9 @@ pub struct MediaEgressStats {
     pub plis: u64,
     /// Number of nacks received.
     pub nacks: u64,
+    /// Number of NACKed packets not resent, under the stream's
+    /// [`ResendLimit`][crate::rtp::ResendLimit].
+    pub resends_refused: u64,
     /// Round-trip-time extracted from the last RTCP receiver report.
     pub rtt: Option<Duration>,
     /// Fraction of packets lost averaged from the RTCP receiver reports received.

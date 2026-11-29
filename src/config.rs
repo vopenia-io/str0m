@@ -15,6 +15,7 @@ use crate::io::DATAGRAM_MTU_TARGET_MIN;
 use crate::io::DATAGRAM_MTU_WARN;
 use crate::pacer::DEFAULT_PACING_FACTOR;
 use crate::rtp_::{Bitrate, Extension, ExtensionMap};
+use crate::streams::{DEFAULT_RTX_RATIO_CAP, ResendLimit};
 
 /// Customized config for creating an [`Rtc`] instance.
 ///
@@ -55,6 +56,8 @@ pub struct RtcConfig {
     pub(crate) pause_threshold: Duration,
     pub(crate) send_buffer_audio: usize,
     pub(crate) send_buffer_video: usize,
+    pub(crate) rtx_ratio_cap: Option<f32>,
+    pub(crate) resend_limit: Option<ResendLimit>,
     pub(crate) rtp_mode: bool,
     pub(crate) enable_raw_packets: bool,
     pub(crate) dtls_version: DtlsVersion,
@@ -727,6 +730,51 @@ impl RtcConfig {
         self
     }
 
+    /// Sets when every send stream clears its queued resends: while resent
+    /// bytes are over this share of the bytes it sent in the last second.
+    /// `None` never clears them. See [`StreamTx::set_rtx_ratio_cap`][crate::rtp::StreamTx::set_rtx_ratio_cap].
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder().set_rtx_ratio_cap(Some(0.5));
+    /// assert_eq!(config.rtx_ratio_cap(), Some(0.5));
+    ///
+    /// // Defaults to 0.15.
+    /// assert_eq!(Rtc::builder().rtx_ratio_cap(), Some(0.15));
+    /// ```
+    pub fn set_rtx_ratio_cap(mut self, cap: Option<f32>) -> Self {
+        self.rtx_ratio_cap = cap;
+        self
+    }
+
+    /// Returns the share of resent bytes over which send streams clear their
+    /// queued resends.
+    pub fn rtx_ratio_cap(&self) -> Option<f32> {
+        self.rtx_ratio_cap
+    }
+
+    /// Sets the limit on how often every send stream resends one packet on
+    /// NACK. See [`ResendLimit`].
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// # use str0m::rtp::ResendLimit;
+    /// let config = Rtc::builder().set_resend_limit(Some(ResendLimit::LIVEKIT));
+    /// assert_eq!(config.resend_limit(), Some(ResendLimit::LIVEKIT));
+    ///
+    /// // Defaults to none: every NACK is answered.
+    /// assert_eq!(Rtc::builder().resend_limit(), None);
+    /// ```
+    pub fn set_resend_limit(mut self, limit: Option<ResendLimit>) -> Self {
+        self.resend_limit = limit;
+        self
+    }
+
+    /// Returns the limit on resends of one packet.
+    pub fn resend_limit(&self) -> Option<ResendLimit> {
+        self.resend_limit
+    }
+
     /// Returns the setting for video resend size.
     ///
     /// ```
@@ -921,6 +969,8 @@ impl Default for RtcConfig {
             pause_threshold: Duration::from_millis(1500),
             send_buffer_audio: 50,
             send_buffer_video: 1000,
+            rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
+            resend_limit: None,
             rtp_mode: false,
             enable_raw_packets: false,
             dtls_version: DtlsVersion::Dtls12,

@@ -39,6 +39,39 @@ pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 
+/// A limit on how often one packet is resent on NACK.
+///
+/// A receiver NACKs a packet again when its resend does not come back in
+/// time, and through jitter it NACKs packets that are only late. Each NACK
+/// answered costs a resend. The limit answers a packet at most
+/// `max_resends` times, each at least `min(max_spacing, 2 × RTT)` after it
+/// was last sent, first or again: as LiveKit's sequencer (3 times, 100 ms).
+/// The RTT is the stream's, from receiver reports; `max_spacing` until one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResendLimit {
+    /// Resends of one packet, at most.
+    pub max_resends: u8,
+    /// The spacing between two sends of one packet, at most: shorter, twice
+    /// the RTT, when that is shorter.
+    pub max_spacing: Duration,
+}
+
+impl ResendLimit {
+    /// LiveKit's: 3 resends, at least min(100 ms, 2 × RTT) apart.
+    pub const LIVEKIT: ResendLimit = ResendLimit {
+        max_resends: 3,
+        max_spacing: Duration::from_millis(100),
+    };
+
+    /// The spacing between two sends of a packet, given the RTT.
+    pub fn spacing(&self, rtt: Option<Duration>) -> Duration {
+        match rtt {
+            Some(rtt) => self.max_spacing.min(rtt.saturating_mul(2)),
+            None => self.max_spacing,
+        }
+    }
+}
+
 /// A recently sampled view of an outgoing stream's send queue.
 ///
 /// str0m refreshes this information as part of its regular pacer and bandwidth-estimation
@@ -147,6 +180,9 @@ pub struct StreamTx {
 
     /// Determines retransmitted bytes ratio value to clear queued resends.
     rtx_ratio_cap: Option<f32>,
+
+    /// The limit on resends of one packet, none by default.
+    resend_limit: Option<ResendLimit>,
 
     /// Last time we produced a SR.
     last_sender_report: Instant,
@@ -338,6 +374,7 @@ impl StreamTx {
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
+            resend_limit: None,
             last_sender_report: already_happened(),
             active: false,
             pending_request_keyframe: None,
@@ -421,6 +458,13 @@ impl StreamTx {
     ) {
         // Dump old cache to avoid having to deal with resizing logic inside the cache impl.
         self.rtx_cache = RtxCache::new(max_packets, max_age);
+        self.set_rtx_ratio_cap(rtx_ratio_cap);
+    }
+
+    /// Set when to clear queued resends because of too many resends, as
+    /// [`StreamTx::set_rtx_cache`], keeping the cache. `None` sends every
+    /// queued resend.
+    pub fn set_rtx_ratio_cap(&mut self, rtx_ratio_cap: Option<f32>) {
         if rtx_ratio_cap.is_some() {
             self.stats
                 .bytes_transmitted
@@ -433,6 +477,12 @@ impl StreamTx {
             self.stats.bytes_retransmitted = None;
         }
         self.rtx_ratio_cap = rtx_ratio_cap;
+    }
+
+    /// Limit how often one packet is resent on NACK, see [`ResendLimit`].
+    /// `None`, the default, answers every NACK.
+    pub fn set_resend_limit(&mut self, limit: Option<ResendLimit>) {
+        self.resend_limit = limit;
     }
 
     /// Set whether this stream is unpaced or not.
@@ -1023,16 +1073,26 @@ impl StreamTx {
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
         // Schedule all resends. They will be handled on next poll_packet
+        let rtt = self.stats.rtt();
         for seq_no in iter {
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
                 // Packet was not available in RTX cache, it has probably expired.
                 continue;
             };
+            let payload_size = packet.payload.len();
+
+            if let Some(limit) = &self.resend_limit
+                && !self.rtx_cache.admit_resend(seq_no, now, limit, rtt)
+            {
+                // Resent recently enough, or often enough.
+                self.stats.increase_resends_refused();
+                continue;
+            }
 
             let resend = Resend {
                 seq_no,
                 queued_at: now,
-                payload_size: packet.payload.len(),
+                payload_size,
             };
             self.resends.push_back(resend);
         }

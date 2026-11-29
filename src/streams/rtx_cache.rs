@@ -6,14 +6,25 @@ use crate::rtp_::SeqNo;
 
 use super::RtpPacket;
 use super::rtx_cache_buf::EvictingBuffer;
+use super::send::ResendLimit;
 
 const RTX_CACHE_SIZE_QUANTIZER: usize = 25;
 const RTX_CACHE_QUANTIZE_SLOTS: usize = DATAGRAM_MAX_PACKET_SIZE / RTX_CACHE_SIZE_QUANTIZER;
 
+/// A sent packet, with what its resends need to know.
+#[derive(Debug)]
+struct Cached {
+    packet: RtpPacket,
+    /// When it was last sent: first, or resent.
+    last_sent: Instant,
+    /// How many NACKs were answered for it.
+    resends: u8,
+}
+
 #[derive(Debug)]
 pub(crate) struct RtxCache {
     // Data, new additions here probably need to be cleared in [`clear`].
-    packet_by_seq_no: EvictingBuffer<RtpPacket>,
+    packet_by_seq_no: EvictingBuffer<Cached>,
 
     // Technically we want [Option<SeqNo>; X] to indicate the absence of
     // a SeqNo. However We can half the storage space by using the sentinel
@@ -33,7 +44,12 @@ impl RtxCache {
         assert!(packet.nackable);
         let seq_no = packet.seq_no;
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
-        self.packet_by_seq_no.push(*seq_no, now, packet);
+        let cached = Cached {
+            packet,
+            last_sent: now,
+            resends: 0,
+        };
+        self.packet_by_seq_no.push(*seq_no, now, cached);
         self.seq_no_by_quantized_size[quantized_size] = seq_no;
         self.remove_old_packets(now);
     }
@@ -43,7 +59,32 @@ impl RtxCache {
     }
 
     pub fn get_cached_packet_by_seq_no(&mut self, seq_no: SeqNo) -> Option<&mut RtpPacket> {
-        self.packet_by_seq_no.get_mut(*seq_no)
+        self.packet_by_seq_no
+            .get_mut(*seq_no)
+            .map(|cached| &mut cached.packet)
+    }
+
+    /// Whether a NACK of `seq_no` at `now` may be answered under `limit`: the
+    /// packet was resent fewer than `max_resends` times, and last sent, first
+    /// or again, at least `limit.spacing(rtt)` ago. If so, counts it resent.
+    pub fn admit_resend(
+        &mut self,
+        seq_no: SeqNo,
+        now: Instant,
+        limit: &ResendLimit,
+        rtt: Option<Duration>,
+    ) -> bool {
+        let Some(cached) = self.packet_by_seq_no.get_mut(*seq_no) else {
+            return false;
+        };
+        if cached.resends >= limit.max_resends
+            || now.saturating_duration_since(cached.last_sent) < limit.spacing(rtt)
+        {
+            return false;
+        }
+        cached.resends += 1;
+        cached.last_sent = now;
+        true
     }
 
     pub fn get_cached_packet_smaller_than(&mut self, max_size: usize) -> Option<&mut RtpPacket> {
@@ -63,8 +104,8 @@ impl RtxCache {
     }
 
     pub(crate) fn last_packet(&self) -> Option<&[u8]> {
-        let packet = self.packet_by_seq_no.last()?;
-        Some(packet.payload.as_ref())
+        let cached = self.packet_by_seq_no.last()?;
+        Some(cached.packet.payload.as_ref())
     }
 
     pub(crate) fn clear(&mut self) {
@@ -164,6 +205,93 @@ mod test {
         );
         assert_eq!(None, rtx_cache.get_cached_packet_by_seq_no(100.into()));
         assert_eq!(None, rtx_cache.get_cached_packet_by_seq_no(101.into()));
+    }
+
+    const LIMIT: ResendLimit = ResendLimit {
+        max_resends: 3,
+        max_spacing: Duration::from_millis(100),
+    };
+
+    #[test]
+    fn a_nack_soon_after_the_first_send_is_not_answered() {
+        let now = Instant::now();
+        let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        assert!(!rtx_cache.admit_resend(1.into(), after(now, 99), &LIMIT, None));
+        assert!(rtx_cache.admit_resend(1.into(), after(now, 100), &LIMIT, None));
+    }
+
+    #[test]
+    fn resends_are_spaced_and_counted() {
+        let now = Instant::now();
+        let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        assert!(rtx_cache.admit_resend(1.into(), after(now, 150), &LIMIT, None));
+        // A NACK repeated before the resend could arrive.
+        assert!(!rtx_cache.admit_resend(1.into(), after(now, 200), &LIMIT, None));
+        assert!(rtx_cache.admit_resend(1.into(), after(now, 250), &LIMIT, None));
+        assert!(rtx_cache.admit_resend(1.into(), after(now, 400), &LIMIT, None));
+        // Three resends: no more, however late.
+        assert!(!rtx_cache.admit_resend(1.into(), after(now, 2000), &LIMIT, None));
+    }
+
+    #[test]
+    fn a_short_round_trip_spaces_resends_by_two_of_it() {
+        let now = Instant::now();
+        let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        let rtt = Some(Duration::from_millis(20));
+        assert!(!rtx_cache.admit_resend(1.into(), after(now, 39), &LIMIT, rtt));
+        assert!(rtx_cache.admit_resend(1.into(), after(now, 40), &LIMIT, rtt));
+        // A long round trip is capped at the limit's spacing.
+        let rtt = Some(Duration::from_millis(400));
+        assert!(rtx_cache.admit_resend(1.into(), after(now, 140), &LIMIT, rtt));
+    }
+
+    #[test]
+    fn a_packet_out_of_the_cache_is_not_admitted() {
+        let now = Instant::now();
+        let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
+        assert!(!rtx_cache.admit_resend(7.into(), after(now, 500), &LIMIT, None));
+    }
+
+    /// Whatever the NACKs' times, the round trip and the limit: a packet is
+    /// resent at most `max_resends` times, each resend at least the spacing
+    /// after the previous send, and a NACK past the spacing is answered
+    /// while resends remain.
+    #[test]
+    fn resends_never_exceed_the_limit_whatever_the_nacks() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        for seed in 0..500_u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let limit = ResendLimit {
+                max_resends: rng.random_range(0..6),
+                max_spacing: Duration::from_millis(rng.random_range(0..300)),
+            };
+            let rtt = rng
+                .random_bool(0.5)
+                .then(|| Duration::from_millis(rng.random_range(0..400)));
+            let spacing = limit.spacing(rtt);
+            let now = Instant::now();
+            let mut rtx_cache = RtxCache::new(100, Duration::from_secs(30));
+            rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+            let mut last_sent = now;
+            let mut resends = 0;
+            let mut at = now;
+            for _ in 0..40 {
+                at += Duration::from_millis(rng.random_range(0..200));
+                let admitted = rtx_cache.admit_resend(1.into(), at, &limit, rtt);
+                let expected =
+                    resends < limit.max_resends && at.duration_since(last_sent) >= spacing;
+                assert_eq!(admitted, expected, "seed {seed}");
+                if admitted {
+                    resends += 1;
+                    last_sent = at;
+                }
+            }
+            assert!(resends <= limit.max_resends, "seed {seed}");
+        }
     }
 
     #[test]

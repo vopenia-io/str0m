@@ -27,6 +27,8 @@ pub(crate) struct StreamTxStats {
     plis: u64,
     /// count of NACKs received
     nacks: u64,
+    /// count of NACKed packets not resent, under the resend limit
+    resends_refused: u64,
     /// round trip time
     /// Can be null in case of missing or bad reports
     rtt: Option<Duration>,
@@ -55,6 +57,7 @@ impl StreamTxStats {
             firs: 0,
             plis: 0,
             nacks: 0,
+            resends_refused: 0,
             rtt: None,
             losses: Losses::new(enable_stats),
             last_rr: None,
@@ -74,6 +77,15 @@ impl StreamTxStats {
 
     pub fn increase_nacks(&mut self) {
         self.nacks += 1;
+    }
+
+    pub fn increase_resends_refused(&mut self) {
+        self.resends_refused += 1;
+    }
+
+    /// The round trip time of the last receiver report, if it gave one.
+    pub fn rtt(&self) -> Option<Duration> {
+        self.rtt
     }
 
     pub fn increase_plis(&mut self) {
@@ -131,6 +143,7 @@ impl StreamTxStats {
                 firs: self.firs,
                 plis: self.plis,
                 nacks: self.nacks,
+                resends_refused: self.resends_refused,
                 rtt: self.rtt,
                 loss,
                 timestamp: now,
