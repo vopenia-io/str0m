@@ -207,10 +207,7 @@ mod test {
         assert_eq!(None, rtx_cache.get_cached_packet_by_seq_no(101.into()));
     }
 
-    const LIMIT: ResendLimit = ResendLimit {
-        max_resends: 3,
-        max_spacing: Duration::from_millis(100),
-    };
+    const LIMIT: ResendLimit = ResendLimit::LIVEKIT;
 
     #[test]
     fn a_nack_soon_after_the_first_send_is_not_answered() {
@@ -249,6 +246,20 @@ mod test {
     }
 
     #[test]
+    fn a_limit_per_round_trip_spaces_by_half_of_it_up_to_ten_times() {
+        let now = Instant::now();
+        let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        let limit = ResendLimit::PER_ROUND_TRIP;
+        let rtt = Some(Duration::from_millis(40));
+        assert!(!rtx_cache.admit_resend(1.into(), after(now, 19), &limit, rtt));
+        let admitted = (1..=30_u64)
+            .filter(|i| rtx_cache.admit_resend(1.into(), after(now, i * 40), &limit, rtt))
+            .count();
+        assert_eq!(admitted, 10);
+    }
+
+    #[test]
     fn a_packet_out_of_the_cache_is_not_admitted() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
@@ -268,6 +279,7 @@ mod test {
             let limit = ResendLimit {
                 max_resends: rng.random_range(0..6),
                 max_spacing: Duration::from_millis(rng.random_range(0..300)),
+                rtt_percent: rng.random_range(0..400),
             };
             let rtt = rng
                 .random_bool(0.5)

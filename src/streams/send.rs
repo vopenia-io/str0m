@@ -44,16 +44,19 @@ pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 /// A receiver NACKs a packet again when its resend does not come back in
 /// time, and through jitter it NACKs packets that are only late. Each NACK
 /// answered costs a resend. The limit answers a packet at most
-/// `max_resends` times, each at least `min(max_spacing, 2 × RTT)` after it
-/// was last sent, first or again: as LiveKit's sequencer (3 times, 100 ms).
-/// The RTT is the stream's, from receiver reports; `max_spacing` until one.
+/// `max_resends` times, each at least `min(max_spacing, RTT × rtt_percent
+/// / 100)` after it was last sent, first or again. LiveKit's sequencer:
+/// 3 times, min(100 ms, 2 × RTT). The RTT is the last a receiver report of
+/// the stream's main SSRC gave; `max_spacing` until one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResendLimit {
     /// Resends of one packet, at most.
     pub max_resends: u8,
-    /// The spacing between two sends of one packet, at most: shorter, twice
-    /// the RTT, when that is shorter.
+    /// The spacing between two sends of one packet, at most.
     pub max_spacing: Duration,
+    /// The spacing between two sends of one packet, in percent of the RTT,
+    /// when that is shorter than `max_spacing`.
+    pub rtt_percent: u32,
 }
 
 impl ResendLimit {
@@ -61,12 +64,26 @@ impl ResendLimit {
     pub const LIVEKIT: ResendLimit = ResendLimit {
         max_resends: 3,
         max_spacing: Duration::from_millis(100),
+        rtt_percent: 200,
+    };
+
+    /// Paced on a receiver that NACKs again every round trip, up to 10
+    /// times, as libwebrtc: 10 resends, at least min(100 ms, RTT / 2) apart.
+    /// Such a NACK reaches the sender about one RTT after its last resend,
+    /// sooner with jitter: half an RTT answers it, and still drops a NACK
+    /// repeated before the resend could have come back.
+    pub const PER_ROUND_TRIP: ResendLimit = ResendLimit {
+        max_resends: 10,
+        max_spacing: Duration::from_millis(100),
+        rtt_percent: 50,
     };
 
     /// The spacing between two sends of a packet, given the RTT.
     pub fn spacing(&self, rtt: Option<Duration>) -> Duration {
         match rtt {
-            Some(rtt) => self.max_spacing.min(rtt.saturating_mul(2)),
+            Some(rtt) => self
+                .max_spacing
+                .min(rtt.saturating_mul(self.rtt_percent) / 100),
             None => self.max_spacing,
         }
     }
