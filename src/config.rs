@@ -15,7 +15,7 @@ use crate::io::DATAGRAM_MTU_TARGET_MIN;
 use crate::io::DATAGRAM_MTU_WARN;
 use crate::pacer::DEFAULT_PACING_FACTOR;
 use crate::rtp_::{Bitrate, Extension, ExtensionMap};
-use crate::streams::{DEFAULT_RTX_RATIO_CAP, ResendLimit};
+use crate::streams::{DEFAULT_RTX_RATIO_CAP, NackPolicy, ResendLimit};
 
 /// Customized config for creating an [`Rtc`] instance.
 ///
@@ -58,6 +58,7 @@ pub struct RtcConfig {
     pub(crate) send_buffer_video: usize,
     pub(crate) rtx_ratio_cap: Option<f32>,
     pub(crate) resend_limit: Option<ResendLimit>,
+    pub(crate) nack_policy: NackPolicy,
     pub(crate) rtp_mode: bool,
     pub(crate) enable_raw_packets: bool,
     pub(crate) dtls_version: DtlsVersion,
@@ -775,6 +776,29 @@ impl RtcConfig {
         self.resend_limit
     }
 
+    /// Sets how every receive stream NACKs a missing packet. See [`NackPolicy`].
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use str0m::Rtc;
+    /// # use str0m::rtp::NackPolicy;
+    /// let chrome = NackPolicy::chrome_like(Duration::from_millis(80));
+    /// let config = Rtc::builder().set_nack_policy(chrome);
+    /// assert_eq!(config.nack_policy(), chrome);
+    ///
+    /// // Defaults to str0m's: every round of NACKs, up to 5 times.
+    /// assert_eq!(Rtc::builder().nack_policy(), NackPolicy::STR0M);
+    /// ```
+    pub fn set_nack_policy(mut self, policy: NackPolicy) -> Self {
+        self.nack_policy = policy;
+        self
+    }
+
+    /// Returns how receive streams NACK a missing packet.
+    pub fn nack_policy(&self) -> NackPolicy {
+        self.nack_policy
+    }
+
     /// Returns the setting for video resend size.
     ///
     /// ```
@@ -971,6 +995,7 @@ impl Default for RtcConfig {
             send_buffer_video: 1000,
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
+            nack_policy: NackPolicy::STR0M,
             rtp_mode: false,
             enable_raw_packets: false,
             dtls_version: DtlsVersion::Dtls12,

@@ -194,7 +194,12 @@ impl Session {
         Session {
             id,
             medias: vec![],
-            streams: Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold),
+            streams: {
+                let mut streams =
+                    Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold);
+                streams.set_nack_policy(config.nack_policy);
+                streams
+            },
             app: None,
             reordering_size_audio: config.reordering_size_audio,
             reordering_size_video: config.reordering_size_video,

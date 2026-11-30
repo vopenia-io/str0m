@@ -9,6 +9,7 @@ use crate::format::Codec;
 use crate::net::{Protocol, Receive};
 use crate::packet::{CodecDepacketizer, CodecExtra, Depacketizer, DepacketizingBuffer, RtpMeta};
 use crate::rtp_::{Frequency, MediaTime, Rtcp, RtcpFb, RtpHeader};
+use crate::streams::NackPolicy;
 use crate::streams::register::ReceiverRegister;
 use crate::streams::rtx_cache_buf::EvictingBuffer;
 use crate::{Input, Output, Rtc};
@@ -136,7 +137,13 @@ pub fn receive_register(data: &[u8]) -> Option<()> {
                 rr.update(seq.into(), arrival, rtp_time, clock_rate);
             }
             1 => {
-                rr.nack_report();
+                let at = start + Duration::from_micros(rng.u64(u64::MAX / 100)?);
+                let policy = if rng.u8(1)? == 0 {
+                    NackPolicy::STR0M
+                } else {
+                    NackPolicy::chrome_like(Duration::from_millis(rng.u64(500)?))
+                };
+                rr.nack_report(at, &policy);
             }
             2 => {
                 rr.reception_report();

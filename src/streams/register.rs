@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::rtp_::{Nack, ReceptionReport, SeqNo};
 
-use super::register_nack::NackRegister;
+use super::register_nack::{NackPolicy, NackRegister};
 
 #[derive(Debug)]
 pub struct ReceiverRegister {
@@ -105,8 +105,12 @@ impl ReceiverRegister {
     }
 
     /// Generates a NACK report
-    pub fn nack_report(&mut self) -> Option<impl Iterator<Item = Nack>> {
-        self.nack.nack_reports()
+    pub fn nack_report(
+        &mut self,
+        now: Instant,
+        policy: &NackPolicy,
+    ) -> Option<impl Iterator<Item = Nack>> {
+        self.nack.nack_reports(now, policy)
     }
 
     /// Create a new reception report.

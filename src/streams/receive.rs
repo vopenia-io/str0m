@@ -19,6 +19,7 @@ use crate::util::{already_happened, calculate_rtt};
 use super::RtpPacket;
 use super::StreamPaused;
 use super::register::ReceiverRegister;
+use super::register_nack::NackPolicy;
 
 /// How many recent packets to remember for placing RED redundant blocks. Must cover the
 /// recovery depth plus some reordering slack.
@@ -56,6 +57,9 @@ pub struct StreamRx {
     ///
     /// Defaults to false.
     suppress_nack: bool,
+
+    /// How this stream NACKs a missing packet.
+    nack_policy: NackPolicy,
 
     /// Timestamp when we got some indication of remote using this stream.
     last_used: Instant,
@@ -168,6 +172,7 @@ impl StreamRx {
             midrid,
             cname: None,
             suppress_nack,
+            nack_policy: NackPolicy::STR0M,
             last_used: already_happened(),
             last_clock_rate: None,
             sender_info: None,
@@ -246,6 +251,11 @@ impl StreamRx {
     /// * bitrate Bitrate.
     pub fn request_remb(&mut self, bitrate: Bitrate) {
         self.pending_request_remb = Some(bitrate);
+    }
+
+    /// Set how this stream NACKs a missing packet, see [`NackPolicy`].
+    pub fn set_nack_policy(&mut self, policy: NackPolicy) {
+        self.nack_policy = policy;
     }
 
     /// Suppress NACK sending.
@@ -797,6 +807,7 @@ impl StreamRx {
 
     pub(crate) fn maybe_create_nack(
         &mut self,
+        now: Instant,
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,
     ) -> Option<()> {
@@ -804,7 +815,11 @@ impl StreamRx {
             return None;
         }
 
-        let nacks = self.register.as_mut().and_then(|r| r.nack_report())?;
+        let policy = self.nack_policy;
+        let nacks = self
+            .register
+            .as_mut()
+            .and_then(|r| r.nack_report(now, &policy))?;
 
         for mut nack in nacks {
             nack.sender_ssrc = sender_ssrc;
@@ -1107,7 +1122,7 @@ mod tests {
             .register
             .as_mut()
             .unwrap()
-            .nack_report()
+            .nack_report(Instant::now(), &NackPolicy::STR0M)
             .into_iter()
             .flatten()
             .flat_map(|n| {

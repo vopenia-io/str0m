@@ -22,6 +22,7 @@ use crate::rtp_::{Rtcp, RtcpFb, RtpHeader};
 use crate::util::already_happened;
 
 pub use self::receive::StreamRx;
+pub use self::register_nack::NackPolicy;
 pub use self::send::{ResendLimit, RtpWrite, StreamTx, StreamTxQueueInfo};
 
 mod receive;
@@ -191,6 +192,7 @@ pub(crate) struct Streams {
     /// Threshold above which an outgoing RTP packet triggers an MTU warning. Used as a
     /// hard cap when selecting RTX cache entries for spurious padding.
     mtu_warn: usize,
+    nack_policy: NackPolicy,
     pause_threshold: Duration,
 }
 
@@ -277,7 +279,13 @@ impl Streams {
             enable_stats,
             mtu_warn,
             pause_threshold,
+            nack_policy: NackPolicy::STR0M,
         }
+    }
+
+    /// How receive streams created from now on NACK a missing packet.
+    pub(crate) fn set_nack_policy(&mut self, policy: NackPolicy) {
+        self.nack_policy = policy;
     }
 
     pub(crate) fn map_dynamic_by_rid(
@@ -402,11 +410,13 @@ impl Streams {
         self.any_nack_active = None;
 
         let rtx = rtx.or_else(|| self.declared_rtx.get(&ssrc).copied());
+        let (pause_threshold, nack_policy) = (self.pause_threshold, self.nack_policy);
 
-        let stream = self
-            .streams_rx
-            .entry(ssrc)
-            .or_insert_with(|| StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold));
+        let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
+            let mut stream = StreamRx::new(ssrc, midrid, suppress_nack, pause_threshold);
+            stream.set_nack_policy(nack_policy);
+            stream
+        });
 
         if let Some(rtx) = rtx {
             stream.maybe_reset_rtx(rtx);
@@ -580,7 +590,7 @@ impl Streams {
             }
 
             if do_nack {
-                stream.maybe_create_nack(sender_ssrc, feedback);
+                stream.maybe_create_nack(now, sender_ssrc, feedback);
             }
 
             stream.handle_timeout(now);
