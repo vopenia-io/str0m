@@ -33,6 +33,18 @@ pub struct SdpApi<'a> {
 }
 
 impl<'a> SdpApi<'a> {
+    /// A mid that neither the session nor a section this offer already adds
+    /// has. `Rtc::new_mid` only knows the session: two sections added to one
+    /// offer could share a mid, and the remote then refused the next offer.
+    fn new_mid(&self) -> Mid {
+        loop {
+            let mid = self.rtc.new_mid();
+            if !self.changes.adds_mid(mid) {
+                break mid;
+            }
+        }
+    }
+
     pub(crate) fn new(rtc: &'a mut Rtc) -> Self {
         SdpApi {
             rtc,
@@ -279,7 +291,7 @@ impl<'a> SdpApi<'a> {
         track_id: Option<String>,
         simulcast: Option<crate::media::Simulcast>,
     ) -> Mid {
-        let mid = self.rtc.new_mid();
+        let mid = self.new_mid();
 
         // https://www.rfc-editor.org/rfc/rfc8830
         // msid-id = 1*64token-char
@@ -443,7 +455,7 @@ impl<'a> SdpApi<'a> {
         let changes_contains_add_app = self.changes.contains_add_app();
 
         if !has_media && !changes_contains_add_app {
-            let mid = self.rtc.new_mid();
+            let mid = self.new_mid();
             self.changes.0.push(Change::AddApp(mid));
         }
 
@@ -1701,6 +1713,15 @@ impl fmt::Debug for SdpPendingOffer {
 }
 
 impl Changes {
+    /// Whether an m-line this change set adds has `mid`.
+    fn adds_mid(&self, mid: Mid) -> bool {
+        self.0.iter().any(|change| match change {
+            Change::AddMedia(add) => add.mid == mid,
+            Change::AddApp(app) => *app == mid,
+            _ => false,
+        })
+    }
+
     pub fn contains_add_app(&self) -> bool {
         for i in 0..self.0.len() {
             if matches!(&self.0[i], Change::AddApp(_)) {
@@ -2791,5 +2812,52 @@ mod test {
             u32::MAX,
             "a=max-message-size larger than u32::MAX should be treated as unbounded"
         );
+    }
+
+    // Two sections added to one offer must never share a mid. `Rtc::new_mid`
+    // only avoids the mids of the session, not those of the offer being
+    // built: with the thread's generator at this seed, both got `jdp`, and the
+    // remote refused the next offer, « Changed order for m-line with mid »
+    // (found by ilimo, P1-35).
+    #[test]
+    fn two_sections_of_one_offer_never_share_a_mid() {
+        crate::init_crypto_default();
+
+        let mut rtc = Rtc::new(Instant::now());
+        fastrand::seed(93_818);
+        let mut changes = rtc.sdp_api();
+        let audio = changes.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let video = changes.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        assert_ne!(audio, video, "one mid for two sections of one offer");
+    }
+
+    // The application m-line and the media of one offer all get their own mid:
+    // 2 000 draws among the 216 000 mids of three characters share one with
+    // near certainty when the draw ignores the offer's own sections. Seeded,
+    // the outcome is the same at each run.
+    #[test]
+    fn the_sections_and_the_application_of_one_offer_all_get_their_own_mid() {
+        crate::init_crypto_default();
+
+        let mut rtc = Rtc::new(Instant::now());
+        fastrand::seed(1);
+        let mut changes = rtc.sdp_api();
+        changes.add_channel("data".into());
+        for _ in 0..2_000 {
+            changes.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        }
+        let mids: Vec<Mid> = changes
+            .changes
+            .0
+            .iter()
+            .filter_map(|change| match change {
+                Change::AddMedia(add) => Some(add.mid),
+                Change::AddApp(mid) => Some(*mid),
+                _ => None,
+            })
+            .collect();
+        let distinct: std::collections::HashSet<Mid> = mids.iter().copied().collect();
+        assert_eq!(mids.len(), 2_001);
+        assert_eq!(distinct.len(), mids.len(), "mids shared within one offer");
     }
 }
