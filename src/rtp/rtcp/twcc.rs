@@ -2698,4 +2698,61 @@ mod test {
             );
         }
     }
+
+    /// P1-55: the transport-wide sequence number goes from 65 535 back to 0 after
+    /// 32.8 s at 2 000 packets/s. Every packet received must still be reported received,
+    /// report after report, with times that do not jump at the wrap.
+    #[test]
+    fn reports_continue_across_the_16_bit_wrap() {
+        let mut reg = TwccRecvRegister::new(100);
+        let start = Instant::now();
+        let first: u16 = 63_536;
+        let mut reported: Vec<(u64, bool, Option<Instant>)> = Vec::new();
+        let mut reports = 0;
+        for i in 0..4_000u64 {
+            let wire = first.wrapping_add(i as u16);
+            let at = start + Duration::from_micros(i * 500);
+            let seq = reg.extend_seq(wire).expect("the wrap extends forward");
+            assert_eq!(*seq, u64::from(first) + i);
+            reg.update_seq(seq, at);
+            if i % 100 == 99 {
+                let report = reg.build_report(1_200).expect("a report every 50 ms");
+                reports += 1;
+                let mut buf = vec![0; report.length_words() * 4];
+                let n = report.write_to(&mut buf);
+                let parsed: Twcc = (&buf[4..n]).try_into().unwrap();
+                assert_eq!(parsed, report);
+                let extend_from: TwccSeq = (u64::from(first) + i - 99).into();
+                for (s, status, time) in parsed.into_iter(start, extend_from) {
+                    reported.push((*s, status != PacketStatus::NotReceived, time));
+                }
+            }
+        }
+        assert_eq!(reports, 40);
+        let seqs: Vec<u64> = reported.iter().map(|r| r.0).collect();
+        let expected: Vec<u64> = (0..4_000).map(|i| u64::from(first) + i).collect();
+        assert_eq!(
+            seqs, expected,
+            "each packet reported once, in order, across the wrap"
+        );
+        assert!(reported.iter().all(|r| r.1), "no packet reported lost");
+        let offsets: Vec<i64> = reported
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let t = r.2.expect("a receive time");
+                let truth = start + Duration::from_micros(i as u64 * 500);
+                if t >= truth {
+                    (t - truth).as_micros() as i64
+                } else {
+                    -((truth - t).as_micros() as i64)
+                }
+            })
+            .collect();
+        let (min, max) = (offsets.iter().min().unwrap(), offsets.iter().max().unwrap());
+        assert!(
+            max - min <= 250,
+            "times jump across the wrap: {min}..{max} us, over one 250 us tick"
+        );
+    }
 }
