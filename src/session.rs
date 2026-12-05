@@ -642,7 +642,9 @@ impl Session {
 
         // Early repair padding has no main stream yet, but still needs transport feedback.
         let mapped = self.mid_and_ssrc_for_header(now, &header);
-        let can_receive = mapped.is_some() || self.is_early_rtx_padding(&header);
+        let can_receive = mapped.is_some()
+            || self.is_early_rtx_padding(&header)
+            || self.is_unmapped_padding(&header);
         if !can_receive {
             trace!("No mid/SSRC for header: {:?}", header);
             return;
@@ -932,6 +934,22 @@ impl Session {
         let is_expected_rid = repair_rid.is_some_and(|rid| media.rids_rx().contains(rid));
         // A regular RID identifies primary traffic, which must go through normal stream discovery.
         header.has_padding && header.ext_vals.rid.is_none() && has_rtx && is_expected_rid
+    }
+
+    /// Padding on an SSRC no stream is mapped to, without MID or RID: Chrome with simulcast pads
+    /// on the RTX SSRC of a layer once reports acknowledged its SSRCs, and stops sending MID and
+    /// RID, so an RTX SSRC that never carried a retransmission names nothing known. Its
+    /// transport-wide sequence number must still be recorded, or the feedback reports it lost
+    /// (P1-55). Like early padding, it goes through SRTP authentication and replay protection
+    /// on the session's per-SSRC history, and only a packet left empty by unpadding is recorded.
+    fn is_unmapped_padding(&self, header: &RtpHeader) -> bool {
+        let params = main_payload_params(&self.codec_config, header.payload_type);
+        header.has_padding
+            && header.ext_vals.transport_cc.is_some()
+            && header.ext_vals.mid.is_none()
+            && header.ext_vals.rid.is_none()
+            && header.ext_vals.rid_repair.is_none()
+            && params.is_some_and(|p| p.resend().is_some())
     }
 
     fn handle_rtcp(&mut self, now: Instant, buf: &[u8]) -> Option<()> {
