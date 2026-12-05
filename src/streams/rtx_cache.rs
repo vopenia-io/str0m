@@ -30,6 +30,10 @@ pub(crate) struct RtxCache {
     // a SeqNo. However We can half the storage space by using the sentinel
     // values SeqNo::MAX to indicate None
     seq_no_by_quantized_size: [SeqNo; RTX_CACHE_QUANTIZE_SLOTS],
+
+    /// The configured age: packets are kept that long at least, and three
+    /// round trips when that is longer (P1-54b, libwebrtc's RtpPacketHistory).
+    min_age: Duration,
 }
 
 impl RtxCache {
@@ -37,7 +41,18 @@ impl RtxCache {
         Self {
             packet_by_seq_no: EvictingBuffer::new(10, max_packet_age, max_packet_count),
             seq_no_by_quantized_size: [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS],
+            min_age: max_packet_age,
         }
+    }
+
+    /// Keeps packets for max(the configured age, 3 × `rtt`). A cache
+    /// configured with no age stays off.
+    pub fn set_rtt(&mut self, rtt: Duration) {
+        if self.min_age.is_zero() {
+            return;
+        }
+        self.packet_by_seq_no
+            .set_max_age(self.min_age.max(rtt.saturating_mul(3)));
     }
 
     pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant) {

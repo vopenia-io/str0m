@@ -805,8 +805,8 @@ impl RtcConfig {
     /// # use str0m::Rtc;
     /// let config = Rtc::builder();
     ///
-    /// // Defaults to 1000.
-    /// assert_eq!(config.send_buffer_video(), 1000);
+    /// // Defaults to 9600, the packets of 1 s at about 90 Mbit/s.
+    /// assert_eq!(config.send_buffer_video(), 9600);
     /// ```
     pub fn send_buffer_video(&self) -> usize {
         self.send_buffer_video
@@ -992,7 +992,7 @@ impl Default for RtcConfig {
             reordering_timeout_video: Some(Duration::from_secs(2)),
             pause_threshold: Duration::from_millis(1500),
             send_buffer_audio: 50,
-            send_buffer_video: 1000,
+            send_buffer_video: 9600,
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
             nack_policy: NackPolicy::STR0M,

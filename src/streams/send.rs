@@ -35,7 +35,13 @@ use super::send_stats::StreamTxStats;
 /// requests smaller than this we use blank packets instead.
 const MIN_SPURIOUS_PADDING_SIZE: usize = 50;
 
-pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
+/// How long a sent packet is kept for resends, at least: three round trips
+/// when that is longer (P1-54b, as libwebrtc's max(1 s, 3 × RTT)).
+pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(1);
+
+/// How many sent packets are kept for resends, at most (libwebrtc's
+/// `kMaxCapacity`). The cache grows to it only as the age requires.
+pub const DEFAULT_RTX_CACHE_PACKETS: usize = 9_600;
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 
@@ -394,7 +400,7 @@ impl StreamTx {
             resends: VecDeque::new(),
             padding: 0,
             blank_packet: RtpPacket::blank(),
-            rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
+            rtx_cache: RtxCache::new(DEFAULT_RTX_CACHE_PACKETS, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
             resend_rtt: None,
@@ -472,7 +478,10 @@ impl StreamTx {
     /// i.e. if `tx_sum / (rtx_sum + tx_sum) > rtx_ratio_cap`. `None` disables this functionality
     /// so all queued resends will be sent.
     ///
-    /// The default is 1024 packets over 3 seconds and RTX cache drop ratio of 0.15.
+    /// `max_age` is a floor: packets are kept for three round trips when that
+    /// is longer.
+    ///
+    /// The default is 9 600 packets over 1 second, and RTX cache drop ratio of 0.15.
     pub fn set_rtx_cache(
         &mut self,
         max_packets: usize,
@@ -481,6 +490,9 @@ impl StreamTx {
     ) {
         // Dump old cache to avoid having to deal with resizing logic inside the cache impl.
         self.rtx_cache = RtxCache::new(max_packets, max_age);
+        if let Some(rtt) = self.resend_rtt {
+            self.rtx_cache.set_rtt(rtt);
+        }
         self.set_rtx_ratio_cap(rtx_ratio_cap);
     }
 
@@ -1071,6 +1083,7 @@ impl StreamTx {
                 self.stats.update_with_rr(now, self.last_sent_seq_no, r);
                 if main && let Some(rtt) = self.stats.rtt() {
                     self.resend_rtt = Some(rtt);
+                    self.rtx_cache.set_rtt(rtt);
                 }
             }
             Nack(_, list) => {

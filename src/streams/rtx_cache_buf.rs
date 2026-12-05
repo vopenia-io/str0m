@@ -62,6 +62,11 @@ impl<T> EvictingBuffer<T> {
         }
     }
 
+    /// Changes how long entries are kept, from the next eviction on.
+    pub fn set_max_age(&mut self, max_age: Duration) {
+        self.max_age = max_age;
+    }
+
     fn index_for_position(&self, position: u64) -> usize {
         (position % self.buf.len() as u64) as usize
     }

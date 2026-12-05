@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Keep sent packets for resends max(1 s, 3 × RTT), up to 9 600 video packets by default (`send_buffer_video`), instead of 3 s and 1 000
   * Keep a missing packet NACKed and accepted for a window in time (`NackPolicy::window`, 1 s or 3 round trips) instead of the last 100 sequence numbers, up to 1 000 missing
   * Limit TWCC feedback reports to 65535 packets #1151
   * Cap TWCC feedback runs at 8191 packets, longer runs were sent as zero-length runs #1150

@@ -522,8 +522,8 @@ fn config_send_buffer_sizes() -> Result<(), RtcError> {
     );
     assert_eq!(
         default_config.send_buffer_video(),
-        1000,
-        "Default video send buffer should be 1000"
+        9600,
+        "Default video send buffer should be 9600"
     );
 
     // Build and verify the Rtc works with custom config
