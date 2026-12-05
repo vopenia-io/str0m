@@ -223,7 +223,11 @@ impl<'a> DirectApi<'a> {
             0
         };
 
-        let exts = self.rtc.session.exts.cloned_with_type(kind.is_audio());
+        let exts = self
+            .rtc
+            .session
+            .exts
+            .cloned_for_media(kind.is_audio(), self.rtc.session.audio_transport_cc);
         let m = Media::from_direct_api(mid, next_index, kind, exts);
 
         self.rtc.session.add_media(m);

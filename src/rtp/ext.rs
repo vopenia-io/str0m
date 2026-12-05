@@ -465,6 +465,19 @@ impl ExtensionMap {
         x
     }
 
+    /// The extensions of a new m-line of this kind, without the
+    /// transport-wide sequence number on audio unless `audio_transport_cc`.
+    pub(crate) fn cloned_for_media(&self, audio: bool, audio_transport_cc: bool) -> Self {
+        let mut x = ExtensionMap::empty();
+        for (id, ext) in self.iter_by_media_type(audio) {
+            if audio && !audio_transport_cc && *ext == Extension::TransportSequenceNumber {
+                continue;
+            }
+            x.set(id, ext.clone());
+        }
+        x
+    }
+
     // https://tools.ietf.org/html/rfc5285
     pub(crate) fn parse(
         &self,

@@ -858,7 +858,12 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
         // If there are additions in the pending changes, prepend them now.
         if let Some(pending) = params.pending {
             new_lines = pending
-                .as_new_medias(new_index_start, &session.codec_config, &session.exts)
+                .as_new_medias(
+                    new_index_start,
+                    &session.codec_config,
+                    &session.exts,
+                    session.audio_transport_cc,
+                )
                 .collect();
         }
 
@@ -1133,6 +1138,7 @@ fn sync_medias<'a>(
                         m,
                         &session.codec_config,
                         &session.exts,
+                        session.audio_transport_cc,
                         &mut session.streams,
                         bundle_mids,
                     );
@@ -1215,6 +1221,7 @@ fn add_new_lines(
                 m,
                 &session.codec_config,
                 &session.exts,
+                session.audio_transport_cc,
                 &mut session.streams,
                 bundle_mids,
             );
@@ -1274,6 +1281,7 @@ fn update_media(
     m: &MediaLine,
     config: &CodecConfig,
     exts: &ExtensionMap,
+    audio_transport_cc: bool,
     streams: &mut Streams,
     bundle_mids: Option<&[Mid]>,
 ) {
@@ -1363,6 +1371,14 @@ fn update_media(
 
         if in_session != ext {
             // Don't set any extensions that aren't enabled in Session.
+            continue;
+        }
+
+        // Keep transport-wide congestion control off audio when configured so.
+        if media.kind().is_audio()
+            && !audio_transport_cc
+            && *in_session == Extension::TransportSequenceNumber
+        {
             continue;
         }
 
@@ -1805,6 +1821,7 @@ impl Changes {
         index_start: usize,
         config: &'b CodecConfig,
         exts: &'b ExtensionMap,
+        audio_transport_cc: bool,
     ) -> impl Iterator<Item = Media> + 'a {
         // Use a separate counter that only advances for entries that actually produce
         // an m-line (AddMedia / AddApp).  Non-media entries (Direction, IceRestart,
@@ -1812,7 +1829,7 @@ impl Changes {
         // indices would be non-contiguous and out of sync with their array positions.
         let mut media_idx = 0usize;
         self.0.iter().filter_map(move |c| {
-            let result = c.as_new_media(index_start + media_idx, config, exts);
+            let result = c.as_new_media(index_start + media_idx, config, exts, audio_transport_cc);
             if result.is_some() {
                 media_idx += 1;
             }
@@ -1859,6 +1876,7 @@ impl Change {
         index: usize,
         config: &CodecConfig,
         exts: &ExtensionMap,
+        audio_transport_cc: bool,
     ) -> Option<Media> {
         use Change::*;
         match self {
@@ -1866,7 +1884,7 @@ impl Change {
                 // TODO can we avoid all this cloning?
                 let mut add = v.clone();
                 add.pts = config.all_for_kind(v.kind, true).map(|p| p.pt()).collect();
-                add.exts = exts.cloned_with_type(v.kind.is_audio());
+                add.exts = exts.cloned_for_media(v.kind.is_audio(), audio_transport_cc);
                 add.index = index;
 
                 Some(Media::from_add_media(add))
@@ -2084,7 +2102,7 @@ mod test {
         let config = CodecConfig::new_with_defaults();
         let exts = ExtensionMap::standard();
 
-        let medias: Vec<Media> = changes.as_new_medias(0, &config, &exts).collect();
+        let medias: Vec<Media> = changes.as_new_medias(0, &config, &exts, true).collect();
 
         // Should produce two Media objects: one for AddApp, one for AddMedia(audio).
         assert_eq!(medias.len(), 2, "Expected 2 media-producing entries");

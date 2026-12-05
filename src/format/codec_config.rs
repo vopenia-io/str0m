@@ -580,6 +580,21 @@ impl CodecConfig {
             })
     }
 
+    /// A copy whose audio payloads do not offer transport-cc feedback when
+    /// `off`. Negotiation keeps a feedback only both sides support, so they
+    /// never take it on.
+    pub(crate) fn without_audio_transport_cc(&self, off: bool) -> Self {
+        let mut config = self.clone();
+        if off {
+            config
+                .params
+                .iter_mut()
+                .filter(|p| p.spec().codec.is_audio())
+                .for_each(|p| p.set_fb_transport_cc(false));
+        }
+        config
+    }
+
     pub(crate) fn update_params(&mut self, remote_params: &[PayloadParams], remote_dir: Direction) {
         // 0-128 of "claimed" PTs. I.e. PTs that we already allocated to something.
         let mut claimed: [bool; 128] = [false; 128];

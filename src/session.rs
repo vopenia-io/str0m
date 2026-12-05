@@ -85,6 +85,9 @@ pub(crate) struct Session {
     pub rtx_ratio_cap: Option<f32>,
     pub resend_limit: Option<ResendLimit>,
 
+    /// Whether audio m-lines negotiate transport-wide congestion control.
+    pub audio_transport_cc: bool,
+
     /// Extension mappings are _per BUNDLE_, but we can only have one a=group BUNDLE
     /// in WebRTC (one ice connection), so they are effectively per session.
     pub exts: ExtensionMap,
@@ -211,11 +214,14 @@ impl Session {
             send_buffer_video: config.send_buffer_video,
             rtx_ratio_cap: config.rtx_ratio_cap,
             resend_limit: config.resend_limit,
+            audio_transport_cc: config.audio_transport_cc,
             exts: config.exts.clone(),
 
             // Both sending and receiving starts from the configured codecs.
             // These can then be changed in the SDP OFFER/ANSWER dance.
-            codec_config: config.codec_config.clone(),
+            codec_config: config
+                .codec_config
+                .without_audio_transport_cc(!config.audio_transport_cc),
             probe_payload_params: None,
 
             srtp_rx: None,
