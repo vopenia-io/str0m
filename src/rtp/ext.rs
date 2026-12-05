@@ -457,14 +457,6 @@ impl ExtensionMap {
         self.iter_by_media_type(false)
     }
 
-    pub(crate) fn cloned_with_type(&self, audio: bool) -> Self {
-        let mut x = ExtensionMap::empty();
-        for (id, ext) in self.iter_by_media_type(audio) {
-            x.set(id, ext.clone());
-        }
-        x
-    }
-
     /// The extensions of a new m-line of this kind, without the
     /// transport-wide sequence number on audio unless `audio_transport_cc`.
     pub(crate) fn cloned_for_media(&self, audio: bool, audio_transport_cc: bool) -> Self {
