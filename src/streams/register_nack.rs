@@ -818,4 +818,65 @@ mod test {
             .count();
         assert_eq!(nacked, 5);
     }
+
+    /// Every sequence number a NACK report asks for, its bitmask unfolded.
+    fn nacked_seqs(reg: &mut NackRegister, now: Instant, policy: &NackPolicy) -> Vec<u64> {
+        let Some(reports) = reg.nack_reports(now, policy) else {
+            return Vec::new();
+        };
+        let mut seqs = Vec::new();
+        for entry in reports.flat_map(|n| n.reports.into_iter()) {
+            seqs.push(u64::from(entry.pid));
+            for bit in 0..16u64 {
+                if entry.blp & (1 << bit) != 0 {
+                    seqs.push(u64::from(entry.pid) + 1 + bit);
+                }
+            }
+        }
+        seqs
+    }
+
+    /// P1-54b: at 40 Mbit/s a retransmission comes back hundreds of packets
+    /// after the loss, well past the last 100 sequence numbers.
+    #[test]
+    fn a_missing_packet_stays_nacked_and_accepted_past_100_packets() {
+        let mut reg = NackRegister::new(None);
+        let start = Instant::now();
+        reg.update(10.into());
+        // 11 is lost, then 300 packets arrive, 80 ms at 40 Mbit/s.
+        for seq in 12..=311u64 {
+            reg.update(seq.into());
+        }
+        let now = start + Duration::from_millis(80);
+        assert_eq!(nacked_seqs(&mut reg, now, &NackPolicy::STR0M), [11]);
+        assert!(reg.accepts(11.into()));
+        assert!(reg.update(11.into()), "the late retransmission is new");
+        assert!(!reg.accepts(11.into()));
+        assert!(!reg.update(11.into()), "and only once");
+    }
+
+    /// P1-54b: a burst of loss is NACKed up to 1000 packets, the most recent.
+    #[test]
+    fn a_long_burst_of_loss_is_nacked_up_to_1000_packets() {
+        let mut reg = NackRegister::new(None);
+        reg.update(0.into());
+        reg.update(2001.into());
+        let seqs = nacked_seqs(&mut reg, Instant::now(), &NackPolicy::STR0M);
+        assert_eq!(seqs.len(), 1000);
+        assert_eq!(seqs.first(), Some(&1001));
+        assert_eq!(seqs.last(), Some(&2000));
+        assert!(!reg.accepts(1000.into()), "given up, beyond 1000 missing");
+        assert!(reg.accepts(1001.into()));
+    }
+
+    /// P1-54b: a jump of 16 384 sequence numbers or more is a discontinuity,
+    /// not a loss to repair.
+    #[test]
+    fn a_jump_of_16384_or_more_is_not_nacked() {
+        let mut reg = NackRegister::new(None);
+        reg.update(0.into());
+        reg.update(20_000.into());
+        assert!(nacked_seqs(&mut reg, Instant::now(), &NackPolicy::STR0M).is_empty());
+        assert!(!reg.accepts(19_999.into()));
+    }
 }

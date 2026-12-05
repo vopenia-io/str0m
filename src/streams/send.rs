@@ -1738,4 +1738,92 @@ mod test {
             now + Duration::from_millis(750)
         );
     }
+
+    /// 40 Mbit/s of 1200-byte packets: one every 240 µs.
+    const PACKET_SPACING_40_MBPS: Duration = Duration::from_micros(240);
+
+    fn sent_packet(seq_no: u64, at: Instant) -> RtpPacket {
+        RtpPacket {
+            header: RtpHeader::default(),
+            seq_no: seq_no.into(),
+            time: MediaTime::from_90khz(0),
+            payload: seq_no.to_be_bytes().into(),
+            vp8_patch: None,
+            timestamp: at,
+            last_sender_info: None,
+            nackable: true,
+        }
+    }
+
+    /// Sends `count` packets 240 µs apart from `start`.
+    fn send_at_40_mbps(stream: &mut StreamTx, start: Instant, count: u64) {
+        for seq_no in 0..count {
+            let at = start + PACKET_SPACING_40_MBPS * seq_no as u32;
+            stream
+                .rtx_cache
+                .cache_sent_packet(sent_packet(seq_no, at), at);
+        }
+    }
+
+    fn stream() -> StreamTx {
+        StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        )
+    }
+
+    /// P1-54b: by default, a stream keeps at least 1 s of packets at 40 Mbit/s,
+    /// and 3 round trips when that is longer.
+    #[test]
+    fn the_resend_history_keeps_a_second_at_40_mbps_and_three_round_trips() {
+        let start = Instant::now();
+        let mut stream = stream();
+        // 1.2 s of packets: the one sent 0.99 s before the last must still be there.
+        send_at_40_mbps(&mut stream, start, 5_000);
+        let back =
+            (Duration::from_millis(990).as_micros() / PACKET_SPACING_40_MBPS.as_micros()) as u64;
+        assert!(
+            stream
+                .rtx_cache
+                .get_cached_packet_by_seq_no((4_999 - back).into())
+                .is_some()
+        );
+
+        // A round trip of 500 ms: 1.5 s of packets, so one sent 1.4 s ago is kept.
+        let mut stream = self::stream();
+        stream.handle_rtcp(
+            start,
+            reception_report(start, 42.into(), Some(Duration::from_millis(500))),
+        );
+        send_at_40_mbps(&mut stream, start, 6_500);
+        let back =
+            (Duration::from_millis(1_400).as_micros() / PACKET_SPACING_40_MBPS.as_micros()) as u64;
+        assert!(
+            stream
+                .rtx_cache
+                .get_cached_packet_by_seq_no((6_499 - back).into())
+                .is_some()
+        );
+    }
+
+    /// P1-54b, for Ilimo: with its bound of 5 120 packets (P1-57), the age
+    /// does not cut the history short of 1 s at 40 Mbit/s.
+    #[test]
+    fn a_bound_of_5120_packets_keeps_a_second_at_40_mbps() {
+        let start = Instant::now();
+        let mut stream = stream();
+        stream.set_rtx_cache(5_120, DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP);
+        send_at_40_mbps(&mut stream, start, 5_000);
+        let back =
+            (Duration::from_millis(1_000).as_micros() / PACKET_SPACING_40_MBPS.as_micros()) as u64;
+        assert!(
+            stream
+                .rtx_cache
+                .get_cached_packet_by_seq_no((4_999 - back).into())
+                .is_some()
+        );
+    }
 }
