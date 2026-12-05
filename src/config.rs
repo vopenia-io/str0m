@@ -61,6 +61,7 @@ pub struct RtcConfig {
     pub(crate) nack_policy: NackPolicy,
     pub(crate) rtp_mode: bool,
     pub(crate) enable_raw_packets: bool,
+    pub(crate) audio_transport_cc: bool,
     pub(crate) dtls_version: DtlsVersion,
     pub(crate) vp9_packetizer_mode: Vp9PacketizerMode,
     pub(crate) snap_enabled: bool,
@@ -838,6 +839,32 @@ impl RtcConfig {
         self.rtp_mode
     }
 
+    /// Whether audio m-lines negotiate transport-wide congestion control: the
+    /// transport-wide sequence number header extension and the `transport-cc`
+    /// feedback of the audio codecs. Video m-lines are not affected.
+    ///
+    /// libwebrtc turns on periodic probing in the application-limited region
+    /// for a sender whose audio stream carries the transport-wide sequence
+    /// number. Leaving it off audio keeps a browser that publishes from that
+    /// probing, as an SFU that does not negotiate it for audio does.
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder();
+    ///
+    /// // Defaults to true.
+    /// assert_eq!(config.audio_transport_cc(), true);
+    /// ```
+    pub fn set_audio_transport_cc(mut self, enabled: bool) -> Self {
+        self.audio_transport_cc = enabled;
+        self
+    }
+
+    /// Whether audio m-lines negotiate transport-wide congestion control.
+    pub fn audio_transport_cc(&self) -> bool {
+        self.audio_transport_cc
+    }
+
     /// Enable the [`Event::RawPacket`][crate::Event::RawPacket] event.
     ///
     /// This clones data, and is therefore expensive.
@@ -998,6 +1025,7 @@ impl Default for RtcConfig {
             nack_policy: NackPolicy::STR0M,
             rtp_mode: false,
             enable_raw_packets: false,
+            audio_transport_cc: true,
             dtls_version: DtlsVersion::Dtls12,
             vp9_packetizer_mode: Vp9PacketizerMode::default(),
             snap_enabled: false,
