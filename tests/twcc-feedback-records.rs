@@ -132,3 +132,67 @@ pub fn requested_padding_goes_out() -> Result<(), RtcError> {
     assert!(bytes >= 5000, "{bytes} bytes of padding");
     Ok(())
 }
+
+/// Ilimo P1-52: the size in a feedback record is the packet as it leaves,
+/// headers and SRTP tag included, as libwebrtc counts it. With the payload
+/// alone, a resend used as padding of a tiny packet counted for almost
+/// nothing: a 2 Mbit/s probe measured 0.77 Mbit/s.
+#[test]
+pub fn feedback_records_count_the_packet_as_it_leaves() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+    let (mut l, mut r) = pair()?;
+    send(&mut l, &mut r, 1, 20)?;
+    let records = drain(&mut l);
+    // A 1000-byte payload, a 12-byte RTP header, the transport-wide
+    // sequence number extension and a 10-byte SRTP tag at least.
+    assert!(
+        records.iter().all(|r| r.size >= 1000 + 12 + 10),
+        "sizes {:?}",
+        records.iter().map(|r| r.size).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+pub fn padding_resent_from_tiny_packets_counts_its_headers() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+    let (mut l, mut r) = pair()?;
+    let pt = l.params_vp8().pt();
+    let ssrc: Ssrc = SSRC.into();
+    for seq in 1..=20u64 {
+        let wallclock = l.start + l.duration();
+        l.direct_api().stream_tx(&ssrc).unwrap().write_rtp(
+            RtpWrite::new(pt, seq.into(), (seq * 3000) as u32, wallclock, vec![1; 8])
+                .nackable(true),
+        );
+        let until = l.last + Duration::from_millis(5);
+        while l.last < until {
+            progress(&mut l, &mut r)?;
+        }
+    }
+    let until = l.last + Duration::from_millis(300);
+    while l.last < until {
+        progress(&mut l, &mut r)?;
+    }
+    drain(&mut l);
+    let padded = l
+        .direct_api()
+        .stream_tx(&ssrc)
+        .unwrap()
+        .request_padding(6000);
+    assert!(padded);
+    let until = l.last + Duration::from_millis(300);
+    while l.last < until {
+        progress(&mut l, &mut r)?;
+    }
+    let records = drain(&mut l);
+    assert!(!records.is_empty());
+    assert!(
+        records.iter().all(|r| r.size >= 8 + 12 + 10),
+        "sizes {:?}",
+        records.iter().map(|r| r.size).take(20).collect::<Vec<_>>()
+    );
+    Ok(())
+}

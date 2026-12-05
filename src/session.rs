@@ -1318,8 +1318,11 @@ impl Session {
             } else {
                 TwccPacketId::new(twcc_seq)
             };
+            // The packet as it leaves, headers and SRTP tag included, as
+            // libwebrtc counts it: with the payload alone, padding resent
+            // from small packets counted for almost nothing (Ilimo P1-52).
             self.twcc_tx_register
-                .register_seq(packet_id, now, payload_size);
+                .register_seq(packet_id, now, protected.len());
         }
 
         // Update BWE subsystem
