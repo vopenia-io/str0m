@@ -786,7 +786,7 @@ impl RtcConfig {
     /// let config = Rtc::builder().set_nack_policy(chrome);
     /// assert_eq!(config.nack_policy(), chrome);
     ///
-    /// // Defaults to str0m's: every round of NACKs, up to 5 times.
+    /// // Defaults to str0m's: every round of NACKs, up to 5 times, tracked for 1 s.
     /// assert_eq!(Rtc::builder().nack_policy(), NackPolicy::STR0M);
     /// ```
     pub fn set_nack_policy(mut self, policy: NackPolicy) -> Self {

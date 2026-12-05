@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Keep a missing packet NACKed and accepted for a window in time (`NackPolicy::window`, 1 s or 3 round trips) instead of the last 100 sequence numbers, up to 1 000 missing
   * Limit TWCC feedback reports to 65535 packets #1151
   * Cap TWCC feedback runs at 8191 packets, longer runs were sent as zero-length runs #1150
   * Ignore TWCC sequence numbers that wrap back before 0 instead of overflowing #1152

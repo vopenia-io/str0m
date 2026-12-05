@@ -1,10 +1,19 @@
-use std::ops::Range;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::rtp_::{Nack, NackEntry, ReportList, SeqNo};
 
-/// Number of out of order packets we keep track of for reports
-const MAX_MISORDER: u64 = 100;
+/// Missing packets tracked for NACK at most: the most recent are kept.
+/// libwebrtc's `kMaxNackPackets`.
+const MAX_MISSING: usize = 1_000;
+
+/// How far behind the highest sequence number a missing packet is still
+/// tracked. A forward jump this long or longer is a discontinuity, not a
+/// loss to repair.
+const MAX_SEQ_AGE: u64 = 16_384;
+
+/// How long a missing packet is NACKed and accepted, by default.
+pub const DEFAULT_NACK_WINDOW: Duration = Duration::from_secs(1);
 
 /// The max number of NACKs we perform for a single packet, by default.
 const MAX_NACKS: u8 = 5;
@@ -13,27 +22,39 @@ const MAX_NACKS: u8 = 5;
 ///
 /// NACKs go out in rounds, at most every 33 ms. A packet still missing is
 /// NACKed again in a later round once `retry_interval` has passed since its
-/// last NACK, up to `max_nacks` times.
+/// last NACK, up to `max_nacks` times. It is tracked, and accepted when it
+/// arrives late, for `window` after it went missing, and for as long as it
+/// still has NACKs to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NackPolicy {
     /// NACKs of one packet, at most.
     pub max_nacks: u8,
     /// Time between two NACKs of one packet, at least.
     pub retry_interval: Duration,
+    /// How long a missing packet is tracked, at least.
+    pub window: Duration,
 }
 
 impl NackPolicy {
-    /// str0m's: every round, up to 5 times.
+    /// str0m's: every round, up to 5 times, tracked for 1 s.
     pub const STR0M: NackPolicy = NackPolicy {
         max_nacks: MAX_NACKS,
         retry_interval: Duration::ZERO,
+        window: DEFAULT_NACK_WINDOW,
     };
 
-    /// Close to libwebrtc's: once per round trip, up to 10 times.
+    /// Close to libwebrtc's: once per round trip, up to 10 times, tracked for
+    /// 1 s or 3 round trips, whichever is longer.
     pub const fn chrome_like(rtt: Duration) -> NackPolicy {
+        let three_rtt = rtt.saturating_mul(3);
         NackPolicy {
             max_nacks: 10,
             retry_interval: rtt,
+            window: if three_rtt.as_nanos() > DEFAULT_NACK_WINDOW.as_nanos() {
+                three_rtt
+            } else {
+                DEFAULT_NACK_WINDOW
+            },
         }
     }
 }
@@ -44,29 +65,28 @@ impl Default for NackPolicy {
     }
 }
 
-/// Circular buffer size
-const BUFFER_SIZE: u64 = MAX_MISORDER + 1;
-
-#[derive(Debug)]
-pub struct NackRegister {
-    /// Status of packets indexed by wrapping SeqNo.
-    packets: Vec<PacketStatus>,
-
-    /// Range of seq numbers considered NACK reporting.
-    active: Option<Range<SeqNo>>,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct PacketStatus {
-    received: bool,
+/// A packet below the highest sequence number that has not arrived.
+#[derive(Debug, Clone, Copy)]
+struct Missing {
+    seq: SeqNo,
+    /// The first NACK round that saw it missing.
+    since: Option<Instant>,
     nack_count: u8,
     last_nack: Option<Instant>,
 }
 
-impl PacketStatus {
+impl Missing {
+    fn new(seq: SeqNo) -> Self {
+        Missing {
+            seq,
+            since: None,
+            nack_count: 0,
+            last_nack: None,
+        }
+    }
+
     fn needs_nack(&self, now: Instant, policy: &NackPolicy) -> bool {
-        !self.received
-            && self.nack_count < policy.max_nacks
+        self.nack_count < policy.max_nacks
             && self
                 .last_nack
                 .is_none_or(|at| now.saturating_duration_since(at) >= policy.retry_interval)
@@ -77,23 +97,41 @@ impl PacketStatus {
         self.last_nack = Some(now);
     }
 
-    fn mark_received(&mut self) -> bool {
-        let new = !self.received;
-        self.received = true;
-        new
-    }
-
-    fn reset(&mut self) {
-        self.received = false;
-        self.nack_count = 0;
-        self.last_nack = None;
+    /// Past the window and done with its NACKs, with a retry interval left
+    /// for the answer to the last one.
+    fn expired(&self, now: Instant, policy: &NackPolicy) -> bool {
+        let Some(since) = self.since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) <= policy.window {
+            return false;
+        }
+        let done = self.nack_count >= policy.max_nacks;
+        let answered = self
+            .last_nack
+            .is_none_or(|at| now.saturating_duration_since(at) >= policy.retry_interval);
+        done && answered
     }
 }
 
+/// The packets a receive stream misses, for its NACKs (P1-54b).
+///
+/// Only missing packets are kept, in sequence order, at most [`MAX_MISSING`]
+/// and none more than [`MAX_SEQ_AGE`] behind the highest sequence number. A
+/// packet at or below the highest one is new only while it is still missing:
+/// a late packet or a retransmission is accepted as long as the policy's
+/// window keeps it, however many packets came since.
+#[derive(Debug)]
+pub struct NackRegister {
+    /// Highest sequence number received.
+    max: Option<SeqNo>,
+    /// Missing packets, in sequence order.
+    missing: VecDeque<Missing>,
+}
+
 struct NackIterator<'a> {
-    reg: &'a mut NackRegister,
-    next: u64,
-    end: u64,
+    missing: std::collections::vec_deque::IterMut<'a, Missing>,
+    pending: Option<&'a mut Missing>,
     now: Instant,
     policy: NackPolicy,
 }
@@ -103,26 +141,28 @@ impl<'a> Iterator for NackIterator<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (now, policy) = (self.now, self.policy);
-        self.next = (self.next..=self.end)
-            .find(|s| self.reg.packet_mut((*s).into()).needs_nack(now, &policy))?;
-
+        let first = match self.pending.take() {
+            Some(m) => m,
+            None => self.missing.find(|m| m.needs_nack(now, &policy))?,
+        };
+        first.nacked(now);
+        let pid = *first.seq;
         let mut entry = NackEntry {
-            pid: self.next as u16,
+            pid: pid as u16,
             blp: 0,
         };
-
-        self.reg.packet_mut(self.next.into()).nacked(now);
-        self.next += 1;
-
-        for (i, s) in (self.next..self.end).take(16).enumerate() {
-            let packet = self.reg.packet_mut(s.into());
-            if packet.needs_nack(now, &policy) {
-                packet.nacked(now);
-                entry.blp |= 1 << i
+        for m in self.missing.by_ref() {
+            if !m.needs_nack(now, &policy) {
+                continue;
             }
-            self.next += 1;
+            let offset = *m.seq - pid;
+            if offset > 16 {
+                self.pending = Some(m);
+                break;
+            }
+            m.nacked(now);
+            entry.blp |= 1 << (offset - 1);
         }
-
         Some(entry)
     }
 }
@@ -132,109 +172,104 @@ impl NackRegister {
     ///
     /// The max_seq_no is to provide a starting point for ROC calculations.
     pub fn new(max_seq_no: Option<SeqNo>) -> Self {
-        let mut n = NackRegister {
-            packets: vec![PacketStatus::default(); BUFFER_SIZE as usize],
-            active: None,
-        };
-
-        if let Some(seq) = max_seq_no {
-            n.init_with_seq(seq);
+        NackRegister {
+            max: max_seq_no,
+            missing: VecDeque::new(),
         }
+    }
 
-        n
+    fn missing_index(&self, seq: SeqNo) -> Result<usize, usize> {
+        self.missing.binary_search_by_key(&seq, |m| m.seq)
     }
 
     pub fn accepts(&self, seq: SeqNo) -> bool {
-        let Some(active) = self.active.clone() else {
+        let Some(max) = self.max else {
             // if we don't have initialized, we do want the first packet.
             return true;
         };
-
-        // behind the window
-        if seq < active.start {
-            return false;
-        }
-
-        !self.packet(seq).received || seq > active.end
+        seq > max || self.missing_index(seq).is_ok()
     }
 
     pub fn update(&mut self, seq: SeqNo) -> bool {
-        let Some(active) = self.active.clone() else {
+        let Some(max) = self.max else {
             // automatically pick up the first seq number
-            self.init_with_seq(seq);
+            self.max = Some(seq);
             return true;
         };
 
-        if seq < active.start {
-            // skip old seq numbers, report as not new
-            return false;
+        if seq <= max {
+            // A late packet or a retransmission is new while it is missing.
+            return match self.missing_index(seq) {
+                Ok(i) => {
+                    self.missing.remove(i);
+                    true
+                }
+                Err(_) => false,
+            };
         }
 
-        let new = !self.packet_mut(seq).received || seq > active.end;
-
-        let end = active.end.max(seq);
-
-        let start: SeqNo = {
-            let min = end.saturating_sub(MAX_MISORDER);
-            let mut start = (*active.start).max(min);
-            while start < *end {
-                if !self.packet_mut(start.into()).received && start != *seq {
-                    break;
-                }
-                start += 1;
+        let gap = *seq - *max - 1;
+        if gap >= MAX_SEQ_AGE {
+            // A discontinuity: nothing before it is worth repairing.
+            if !self.missing.is_empty() {
+                trace!(
+                    "Seq no jump of {}, {} missing given up",
+                    gap,
+                    self.missing.len()
+                );
             }
-            start.into()
-        };
+            self.missing.clear();
+        } else {
+            let first = (*seq).saturating_sub(MAX_MISSING as u64).max(*max + 1);
+            self.missing
+                .extend((first..*seq).map(|s| Missing::new(s.into())));
+        }
+        self.max = Some(seq);
 
-        // reset packets that are rolling our of the nack window
-        for (i, s) in (*active.start..*start).enumerate() {
-            let p = self.packet_mut(s.into());
-            if !p.received && s != *seq {
-                trace!("Seq no {} missing after {} attempts", s, p.nack_count);
-            }
-            self.packet_mut(s.into()).reset();
-
-            if i > self.packets.len() {
-                // we have reset all entries already
+        // The most recent MAX_MISSING, none older than MAX_SEQ_AGE.
+        let oldest = (*seq).saturating_sub(MAX_SEQ_AGE);
+        while let Some(m) = self.missing.front() {
+            if self.missing.len() <= MAX_MISSING && *m.seq >= oldest {
                 break;
             }
+            trace!("Seq no {} missing after {} attempts", m.seq, m.nack_count);
+            self.missing.pop_front();
         }
 
-        if (start..=end).contains(&seq) {
-            self.packet_mut(seq).mark_received();
-        }
-
-        self.active = Some(start..end);
-
-        new
-    }
-
-    fn init_with_seq(&mut self, seq: SeqNo) {
-        self.active = Some(seq..seq);
-        self.packet_mut(seq).mark_received();
+        true
     }
 
     pub fn max_seq(&self) -> Option<SeqNo> {
-        self.active.as_ref().map(|a| a.end)
+        self.max
     }
 
     /// Create a new nack report
     ///
-    /// This modifies the state as it counts how many times packets have been nacked
+    /// This modifies the state as it counts how many times packets have been nacked,
+    /// and gives up on the missing packets the policy no longer keeps.
     pub fn nack_reports(
         &mut self,
         now: Instant,
         policy: &NackPolicy,
     ) -> Option<impl Iterator<Item = Nack>> {
-        let Range { start, end } = self.active.clone()?;
-        let start =
-            (*start..=*end).find(|s| self.packet_mut((*s).into()).needs_nack(now, policy))?;
+        for m in self.missing.iter_mut() {
+            m.since.get_or_insert(now);
+        }
+        self.missing.retain(|m| {
+            let expired = m.expired(now, policy);
+            if expired {
+                trace!("Seq no {} missing after {} attempts", m.seq, m.nack_count);
+            }
+            !expired
+        });
+        if !self.missing.iter().any(|m| m.needs_nack(now, policy)) {
+            return None;
+        }
 
         Some(
             ReportList::lists_from_iter(NackIterator {
-                reg: self,
-                next: start,
-                end: *end,
+                missing: self.missing.iter_mut(),
+                pending: None,
                 now,
                 policy: *policy,
             })
@@ -249,38 +284,23 @@ impl NackRegister {
         )
     }
 
-    fn as_index(&self, seq: SeqNo) -> usize {
-        (*seq % self.packets.len() as u64) as usize
-    }
-
-    fn packet(&self, seq: SeqNo) -> &PacketStatus {
-        let index = self.as_index(seq);
-        &self.packets[index]
-    }
-
-    fn packet_mut(&mut self, seq: SeqNo) -> &mut PacketStatus {
-        let index = self.as_index(seq);
-        &mut self.packets[index]
+    /// The first missing packet, or the highest sequence number when none is.
+    #[cfg(test)]
+    fn window_start(&self) -> Option<SeqNo> {
+        self.missing.front().map(|m| m.seq).or(self.max)
     }
 }
 
 #[cfg(test)]
 mod test {
-    use std::ops::Range;
 
     use std::time::{Duration, Instant};
 
-    use crate::streams::register_nack::MAX_MISORDER;
-
     use super::{NackPolicy, NackRegister};
 
-    fn assert_update(
-        reg: &mut NackRegister,
-        seq: u64,
-        expect_new: bool,
-        expect_received: bool,
-        expect_active: Range<u64>,
-    ) {
+    /// `update(seq)` says new or not, and the window then starts at `start`:
+    /// the first missing packet, or the highest one when none is.
+    fn assert_update(reg: &mut NackRegister, seq: u64, expect_new: bool, start: u64) {
         assert_eq!(
             reg.update(seq.into()),
             expect_new,
@@ -288,87 +308,38 @@ mod test {
             seq,
             if expect_new { "" } else { " NOT" }
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(
-            reg.packet_mut(seq.into()).received,
-            expect_received,
-            "seq {} expected to{} be received in {:?}",
-            seq,
-            if expect_received { "" } else { " NOT" },
-            active
-        );
-        assert_eq!(active, expect_active.start.into()..expect_active.end.into());
-        assert_not_dirty(reg);
-    }
-
-    fn assert_not_dirty(reg: &NackRegister) {
-        // we should leave no dirty state outside of the nack window
-        let active = reg.active.clone().expect("nack range");
-        let active = (*active.start..=*active.end)
-            .map(|seq| reg.as_index(seq.into()))
-            .collect::<Vec<_>>();
-
-        for i in 0..reg.packets.len() {
-            if active.contains(&i) {
-                continue;
-            }
-            assert!(
-                !reg.packets[i].received && reg.packets[i].nack_count == 0,
-                "dirty state at index {} outside of nack window {:?}",
-                i,
-                active,
-            );
-        }
+        assert!(!reg.accepts(seq.into()), "seq {seq} is no longer accepted");
+        assert_eq!(reg.window_start(), Some(start.into()), "after seq {seq}");
     }
 
     #[test]
-    fn active_window_sliding() {
+    fn missing_packets_stay_in_the_window() {
         let mut reg = NackRegister::new(None);
 
         assert!(reg.accepts(10.into()));
-        assert_update(&mut reg, 10, true, true, 10..10);
+        assert_update(&mut reg, 10, true, 10);
 
-        // packet before window start is ignored
+        // a packet before the first one is ignored
         assert!(!reg.accepts(9.into()));
-        assert_update(&mut reg, 9, false, false, 10..10);
+        assert_update(&mut reg, 9, false, 10);
 
         // duped packet
-        assert!(!reg.accepts(10.into()));
-        assert_update(&mut reg, 10, false, true, 10..10);
+        assert_update(&mut reg, 10, false, 10);
 
-        // future packets accepted, window not sliding
-        let next = 10 + MAX_MISORDER;
-        assert!(reg.accepts(next.into()));
-        assert_update(&mut reg, next, true, true, 11..next);
-        let next = 11 + MAX_MISORDER;
-        assert!(reg.accepts(next.into()));
-        assert_update(&mut reg, next, true, true, 11..next);
+        // future packets accepted, the ones skipped missing
+        assert!(reg.accepts(110.into()));
+        assert_update(&mut reg, 110, true, 11);
+        assert_update(&mut reg, 112, true, 11);
 
-        // future packet accepted, sliding window
-        let next = 12 + MAX_MISORDER;
-        assert!(reg.accepts(next.into()));
-        assert_update(&mut reg, next, true, true, 12..next);
+        // 11 stays missing past 100 packets (P1-54b)
+        assert!(reg.accepts(11.into()));
+        assert!(reg.accepts(111.into()));
 
-        // older packet received within window
-        let next = 13;
-        assert!(reg.accepts(next.into()));
-        assert_update(&mut reg, next, true, true, 12..(12 + MAX_MISORDER));
-
-        // do not want the same packet again
-        assert!(!reg.accepts(next.into()));
-
-        // future packet accepted, sliding window start skips over received
-        let next = 13 + MAX_MISORDER;
-        assert!(reg.accepts(next.into()));
-        assert_update(&mut reg, next, true, true, 14..next);
-
-        // do not want the same packet again
-        assert!(!reg.accepts(next.into()));
-
-        // older packet accepted, window star moves ahead
-        let next = 14;
-        assert!(reg.accepts(next.into()));
-        assert_update(&mut reg, next, true, false, 15..(13 + MAX_MISORDER));
+        // an older packet received within the window
+        assert_update(&mut reg, 13, true, 11);
+        assert_update(&mut reg, 11, true, 12);
+        assert_update(&mut reg, 12, true, 14);
+        assert_update(&mut reg, 12, false, 14);
     }
 
     #[test]
@@ -548,8 +519,7 @@ mod test {
             reg.nack_reports(Instant::now(), &NackPolicy::STR0M)
                 .is_none()
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 105);
+        assert_eq!(reg.window_start(), Some(105.into()));
 
         for i in &[
             106, 108, 109, 110, 111, 112, 113, 114, 115, //
@@ -560,8 +530,7 @@ mod test {
             reg.nack_reports(Instant::now(), &NackPolicy::STR0M)
                 .is_some()
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 107);
+        assert_eq!(reg.window_start(), Some(107.into()));
 
         reg.update(107.into()); // Got 107 via RTX
 
@@ -572,8 +541,7 @@ mod test {
             nacks.is_none(),
             "Expected no NACKs to be generated after repairing the stream, got {nacks:?}"
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 115);
+        assert_eq!(reg.window_start(), Some(115.into()));
     }
 
     #[test]
@@ -588,21 +556,18 @@ mod test {
         }
 
         reg.update(107.into()); // Got 107 via RTX
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 115);
+        assert_eq!(reg.window_start(), Some(115.into()));
 
         for i in 116..3106 {
             reg.update(i.into());
         }
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 3105);
+        assert_eq!(reg.window_start(), Some(3105.into()));
 
         for i in &[3106, 3108, 3109, 3110, 3111, 3112, 3113, 3114, 3115] {
             reg.update((*i).into()); // Missing at postion 107 again
         }
 
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 3107);
+        assert_eq!(reg.window_start(), Some(3107.into()));
     }
 
     #[test]
@@ -692,8 +657,7 @@ mod test {
             reg.nack_reports(Instant::now(), &NackPolicy::STR0M)
                 .is_none()
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 3003);
+        assert_eq!(reg.window_start(), Some(3003.into()));
 
         for i in 3004..=3008 {
             reg.update(i.into());
@@ -703,8 +667,7 @@ mod test {
             .nack_reports(Instant::now(), &NackPolicy::STR0M)
             .map(Vec::from_iter);
         assert!(report.is_none(), "Expected empty NACKs got {:?}", report);
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 3008);
+        assert_eq!(reg.window_start(), Some(3008.into()));
     }
 
     #[test]
@@ -717,8 +680,7 @@ mod test {
             reg.nack_reports(Instant::now(), &NackPolicy::STR0M)
                 .is_none()
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 65534);
+        assert_eq!(reg.window_start(), Some(65534.into()));
 
         for i in 65536..=65566 {
             reg.update(i.into());
@@ -728,8 +690,7 @@ mod test {
             reg.nack_reports(Instant::now(), &NackPolicy::STR0M)
                 .is_some()
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 65535);
+        assert_eq!(reg.window_start(), Some(65535.into()));
 
         for i in 65567..=65666 {
             reg.update(i.into());
@@ -741,8 +702,7 @@ mod test {
             reg.nack_reports(Instant::now(), &NackPolicy::STR0M)
                 .is_none()
         );
-        let active = reg.active.clone().expect("nack range");
-        assert_eq!(*active.start, 65666);
+        assert_eq!(reg.window_start(), Some(65666.into()));
     }
 
     #[test]
