@@ -33,6 +33,17 @@ pub struct Twcc {
 }
 
 impl Twcc {
+    /// The statuses in this report, and how many say not received (P1-55 diagnostics).
+    #[cfg(feature = "twcc-diag")]
+    pub(crate) fn status_counts(&self) -> (u64, u64) {
+        let not_received = self
+            .clone()
+            .into_iter(Instant::now(), 0.into())
+            .filter(|(_, status, _)| *status == PacketStatus::NotReceived)
+            .count() as u64;
+        (u64::from(self.status_count), not_received)
+    }
+
     fn chunks_byte_len(&self) -> usize {
         self.chunks.len() * 2
     }

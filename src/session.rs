@@ -102,6 +102,8 @@ pub(crate) struct Session {
     last_twcc: Instant,
     twcc: u64,
     twcc_rx_register: TwccRecvRegister,
+    #[cfg(feature = "twcc-diag")]
+    twcc_diag: TwccDiag,
     twcc_tx_register: TwccSendRegister,
     max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
 
@@ -224,6 +226,8 @@ impl Session {
             last_twcc: already_happened(),
             twcc: 0,
             twcc_rx_register: TwccRecvRegister::new(100),
+            #[cfg(feature = "twcc-diag")]
+            twcc_diag: TwccDiag::default(),
             twcc_tx_register: TwccSendRegister::new(1000),
             max_rx_seq_lookup: HashMap::new(),
             bwe,
@@ -305,6 +309,8 @@ impl Session {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), RtcError> {
+        #[cfg(feature = "twcc-diag")]
+        self.twcc_diag.maybe_log(now);
         if self.rtp_closing {
             return Ok(());
         }
@@ -473,6 +479,8 @@ impl Session {
     fn create_twcc_feedback(&mut self, sender_ssrc: Ssrc, now: Instant) -> Option<()> {
         self.last_twcc = now;
         let mut twcc = self.twcc_rx_register.build_report(self.mtu() - 100)?;
+        #[cfg(feature = "twcc-diag")]
+        self.twcc_diag.report(&twcc);
 
         // These SSRC are on media level, but twcc is on session level,
         // we fill in the first discovered media SSRC in each direction.
@@ -645,6 +653,8 @@ impl Session {
         let can_receive = mapped.is_some() || self.is_early_rtx_padding(&header);
         if !can_receive {
             trace!("No mid/SSRC for header: {:?}", header);
+            #[cfg(feature = "twcc-diag")]
+            self.twcc_diag.dropped(&header, TwccDrop::UnknownSsrc);
             return;
         }
 
@@ -652,6 +662,8 @@ impl Session {
             Some(v) => v,
             None => {
                 trace!("Rejecting SRTP while missing SrtpContext");
+                #[cfg(feature = "twcc-diag")]
+                self.twcc_diag.dropped(&header, TwccDrop::NoSrtp);
                 return;
             }
         };
@@ -670,6 +682,8 @@ impl Session {
                     "No payload params could be found (main or RTX) for {:?}",
                     header.payload_type
                 );
+                #[cfg(feature = "twcc-diag")]
+                self.twcc_diag.dropped(&header, TwccDrop::NoPayloadParams);
                 return;
             }
         };
@@ -703,6 +717,8 @@ impl Session {
                 "Ignoring dupe packet ssrc: {} seq_no: {}",
                 header.ssrc, seq_no
             );
+            #[cfg(feature = "twcc-diag")]
+            self.twcc_diag.dropped(&header, TwccDrop::Duplicate);
             return;
         }
 
@@ -722,6 +738,8 @@ impl Session {
                     seq_no,
                     is_repair
                 );
+                #[cfg(feature = "twcc-diag")]
+                self.twcc_diag.dropped(&header, TwccDrop::SrtpFailed);
                 return;
             }
         };
@@ -731,6 +749,8 @@ impl Session {
                 Some(d) => d,
                 None => {
                     trace!("unpadding of unprotected payload failed");
+                    #[cfg(feature = "twcc-diag")]
+                    self.twcc_diag.dropped(&header, TwccDrop::BadPadding);
                     return;
                 }
             }
@@ -741,6 +761,9 @@ impl Session {
         // The header padding flag alone does not mean the packet contains only padding.
         // Authenticate and unpad first; media payload needs a mapped stream to be processed.
         if stream.is_none() && !data.is_empty() {
+            #[cfg(feature = "twcc-diag")]
+            self.twcc_diag
+                .dropped(&header, TwccDrop::MediaWithoutStream);
             return;
         }
 
@@ -1669,5 +1692,75 @@ mod tests {
             un_red(&mut header, &data, expected_primary_pt).is_none(),
             "RED associated with Opus must not reinterpret a PCMU primary block as Opus"
         );
+    }
+}
+
+/// Why a packet's transport-wide sequence number was not recorded (P1-55 diagnostics).
+#[cfg(feature = "twcc-diag")]
+#[derive(Debug, Clone, Copy)]
+enum TwccDrop {
+    UnknownSsrc,
+    NoSrtp,
+    NoPayloadParams,
+    Duplicate,
+    SrtpFailed,
+    BadPadding,
+    MediaWithoutStream,
+}
+
+/// What the transport-wide feedback sent to the remote sender leaves out, logged once a second
+/// (P1-55, `twcc-diag` feature): packets carrying a transport-wide sequence number that were
+/// dropped before it was recorded, by reason, and the statuses the reports said not received.
+#[cfg(feature = "twcc-diag")]
+#[derive(Debug, Default)]
+struct TwccDiag {
+    since: Option<Instant>,
+    dropped: [u64; 7],
+    reports: u64,
+    statuses: u64,
+    not_received: u64,
+}
+
+#[cfg(feature = "twcc-diag")]
+impl TwccDiag {
+    fn dropped(&mut self, header: &RtpHeader, reason: TwccDrop) {
+        if header.ext_vals.transport_cc.is_some() {
+            self.dropped[reason as usize] += 1;
+        }
+    }
+
+    fn report(&mut self, twcc: &crate::rtp_::Twcc) {
+        let (statuses, not_received) = twcc.status_counts();
+        self.reports += 1;
+        self.statuses += statuses;
+        self.not_received += not_received;
+    }
+
+    fn maybe_log(&mut self, now: Instant) {
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) < Duration::from_secs(1) {
+            return;
+        }
+        let d = self.dropped;
+        if self.reports > 0 || d.iter().any(|c| *c > 0) {
+            info!(
+                target: "str0m::twcc_diag",
+                reports = self.reports,
+                statuses = self.statuses,
+                not_received = self.not_received,
+                unknown_ssrc = d[TwccDrop::UnknownSsrc as usize],
+                no_srtp = d[TwccDrop::NoSrtp as usize],
+                no_payload_params = d[TwccDrop::NoPayloadParams as usize],
+                duplicate = d[TwccDrop::Duplicate as usize],
+                srtp_failed = d[TwccDrop::SrtpFailed as usize],
+                bad_padding = d[TwccDrop::BadPadding as usize],
+                media_without_stream = d[TwccDrop::MediaWithoutStream as usize],
+                "transport-wide feedback"
+            );
+        }
+        *self = TwccDiag {
+            since: Some(now),
+            ..Default::default()
+        };
     }
 }

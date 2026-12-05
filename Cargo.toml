@@ -100,6 +100,10 @@ rand = "0.9.0"
 
 [features]
 default = ["aws-lc-rs", "examples"]
+# Diagnostics of the transport-wide feedback sent to a remote sender (P1-55): packets whose
+# transport-wide sequence number was dropped before being recorded, by reason, and the statuses
+# reported not received, logged once a second (target str0m::twcc_diag). Off by default.
+twcc-diag = []
 aws-lc-rs = ["dep:str0m-aws-lc-rs"]
 rust-crypto = ["dep:str0m-rust-crypto"]
 openssl = ["dep:str0m-openssl"]
