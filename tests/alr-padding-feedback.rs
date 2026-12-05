@@ -34,6 +34,9 @@ struct Setup {
     main: u32,
     rtx: u32,
     rid: Option<&'static str>,
+    /// Whether packets carry MID and RID: Chrome drops them once a report
+    /// acknowledged their SSRC.
+    ids: bool,
 }
 
 fn setup(simulcast: bool) -> Setup {
@@ -101,6 +104,7 @@ fn setup(simulcast: bool) -> Setup {
         main,
         rtx,
         rid: simulcast.then_some("h"),
+        ids: true,
     }
 }
 
@@ -131,9 +135,9 @@ impl Setup {
             sequence_number: seq,
             timestamp: 3000 + u32::from(seq),
             ext_vals: ExtensionValues {
-                mid: Some(self.mid),
-                rid: self.rid.filter(|_| !repair).map(Into::into),
-                rid_repair: self.rid.filter(|_| repair).map(Into::into),
+                mid: self.ids.then_some(self.mid),
+                rid: self.rid.filter(|_| self.ids && !repair).map(Into::into),
+                rid_repair: self.rid.filter(|_| self.ids && repair).map(Into::into),
                 transport_cc: Some(twcc),
                 ..Default::default()
             },
@@ -229,4 +233,24 @@ fn alr_padding_and_rtx_copies_are_reported_received_one_layer() {
 #[test]
 fn alr_padding_and_rtx_copies_are_reported_received_simulcast() {
     assert_eq!(alr_traffic(true), expected());
+}
+
+/// Chrome with simulcast, once reports acknowledged its SSRCs, sends no MID
+/// or RID any more. Padding on an RTX SSRC that never carried a repaired RID
+/// (no loss yet, so no retransmission) names nothing the receiver knows; its
+/// transport-wide sequence number must still come back received.
+#[test]
+fn alr_padding_on_an_rtx_ssrc_not_yet_linked_is_reported_received() {
+    let mut s = setup(true);
+    for seq in 100..110 {
+        s.send(Kind::Media, seq, (seq - 99) as u16);
+    }
+    s.ids = false;
+    s.send(Kind::Media, 110, 11);
+    s.send(Kind::RtxPadding, 500, 12);
+    s.send(Kind::RtxPadding, 501, 13);
+    s.send(Kind::Media, 111, 14);
+    s.advance(Duration::from_millis(200));
+    let expected: Vec<(u64, bool)> = (1..=14).map(|seq| (seq, true)).collect();
+    assert_eq!(s.feedback(), expected);
 }
