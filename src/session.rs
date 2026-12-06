@@ -983,27 +983,39 @@ impl Session {
 
             if let RtcpFb::Twcc(twcc) = fb {
                 trace!("Handle TWCC: {:?}", twcc);
-                let maybe_records = self.twcc_tx_register.apply_report(twcc, now);
+                // The records borrow the register until they are dropped.
+                {
+                    let maybe_records = self.twcc_tx_register.apply_report(twcc, now);
 
-                if let Some(records) = maybe_records {
-                    if let Some(bwe) = &mut self.bwe {
-                        bwe.update(records, now);
-                    } else if self.twcc_feedback_capacity > 0 {
-                        for record in records {
-                            if self.twcc_feedback.len() >= self.twcc_feedback_capacity {
-                                self.twcc_feedback.pop_front();
+                    if let Some(records) = maybe_records {
+                        if let Some(bwe) = &mut self.bwe {
+                            bwe.update(records, now);
+                        } else if self.twcc_feedback_capacity > 0 {
+                            for record in records {
+                                if self.twcc_feedback.len() >= self.twcc_feedback_capacity {
+                                    self.twcc_feedback.pop_front();
+                                }
+                                self.twcc_feedback.push_back(TwccFeedback {
+                                    seq: *record.seq(),
+                                    send_time: record.local_send_time(),
+                                    size: record.size(),
+                                    remote_recv_time: record.remote_recv_time(),
+                                    probe_cluster: record.cluster().map(|c| *c),
+                                });
                             }
-                            self.twcc_feedback.push_back(TwccFeedback {
-                                seq: *record.seq(),
-                                send_time: record.local_send_time(),
-                                size: record.size(),
-                                remote_recv_time: record.remote_recv_time(),
-                                probe_cluster: record.cluster().map(|c| *c),
-                            });
                         }
                     }
                 }
                 need_configure_pacer = true;
+
+                // The round trip of the transport-wide feedback spaces the
+                // resends of every send stream from the first feedback on,
+                // before any receiver report (P1-62).
+                if let Some(rtt) = self.twcc_tx_register.rtt() {
+                    for stream in self.streams.streams_tx() {
+                        stream.set_twcc_rtt(rtt, now);
+                    }
+                }
 
                 // The funky thing about TWCC reports is that they are never stapled
                 // together with other RTCP packet. If they were though, we want to

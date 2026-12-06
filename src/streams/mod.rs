@@ -23,7 +23,9 @@ use crate::util::already_happened;
 
 pub use self::receive::StreamRx;
 pub use self::register_nack::NackPolicy;
-pub use self::send::{ResendLimit, RtpWrite, StreamTx, StreamTxQueueInfo};
+pub use self::send::{
+    ResendAdmission, ResendLimit, ResendRttSource, RtpWrite, StreamTx, StreamTxQueueInfo,
+};
 
 mod receive;
 pub(crate) mod register;

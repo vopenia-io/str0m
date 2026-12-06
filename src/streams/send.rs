@@ -52,8 +52,11 @@ pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 /// answered costs a resend. The limit answers a packet at most
 /// `max_resends` times, each at least `min(max_spacing, RTT × rtt_percent
 /// / 100)` after it was last sent, first or again. LiveKit's sequencer:
-/// 3 times, min(100 ms, 2 × RTT). The RTT is the last a receiver report of
-/// the stream's main SSRC gave; `max_spacing` until one.
+/// 3 times, min(100 ms, 2 × RTT). The RTT is the one the transport-wide
+/// feedback gave within the last second, else the last a receiver report of
+/// the stream's main SSRC gave; `spacing_without_rtt` until one. With
+/// `space_first_resend` off, the first resend of a packet is not spaced from
+/// its first send: only resends are spaced from one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResendLimit {
     /// Resends of one packet, at most.
@@ -63,7 +66,35 @@ pub struct ResendLimit {
     /// The spacing between two sends of one packet, in percent of the RTT,
     /// when that is shorter than `max_spacing`.
     pub rtt_percent: u32,
+    /// The spacing while no RTT is known.
+    pub spacing_without_rtt: Duration,
+    /// Whether the first resend of a packet is spaced from its first send.
+    pub space_first_resend: bool,
 }
+
+/// What a NACK of one packet got under a [`ResendLimit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResendAdmission {
+    /// Resent.
+    Accepted,
+    /// Resent `max_resends` times already.
+    TooMany,
+    /// Last sent less than the spacing ago.
+    TooSoon,
+}
+
+/// Where the RTT that spaces resends came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResendRttSource {
+    /// The transport-wide feedback, within the last second.
+    Twcc,
+    /// A reception report of the stream's main SSRC.
+    ReceptionReport,
+}
+
+/// A transport-wide feedback gives the RTT that spaces resends while it is
+/// this recent; a receiver report's takes over after.
+const TWCC_RTT_MAX_AGE: Duration = Duration::from_secs(1);
 
 impl ResendLimit {
     /// LiveKit's: 3 resends, at least min(100 ms, 2 × RTT) apart.
@@ -71,6 +102,8 @@ impl ResendLimit {
         max_resends: 3,
         max_spacing: Duration::from_millis(100),
         rtt_percent: 200,
+        spacing_without_rtt: Duration::from_millis(100),
+        space_first_resend: true,
     };
 
     /// Paced on a receiver that NACKs again every round trip, up to 10
@@ -82,6 +115,8 @@ impl ResendLimit {
         max_resends: 10,
         max_spacing: Duration::from_millis(100),
         rtt_percent: 50,
+        spacing_without_rtt: Duration::from_millis(100),
+        space_first_resend: true,
     };
 
     /// The spacing between two sends of a packet, given the RTT.
@@ -90,7 +125,19 @@ impl ResendLimit {
             Some(rtt) => self
                 .max_spacing
                 .min(rtt.saturating_mul(self.rtt_percent) / 100),
-            None => self.max_spacing,
+            None => self.spacing_without_rtt,
+        }
+    }
+
+    /// Whether a NACK of a packet resent `resends` times, last sent `since`
+    /// ago, is answered given the RTT.
+    pub fn admits(&self, resends: u8, since: Duration, rtt: Option<Duration>) -> ResendAdmission {
+        if resends >= self.max_resends {
+            ResendAdmission::TooMany
+        } else if (resends > 0 || self.space_first_resend) && since < self.spacing(rtt) {
+            ResendAdmission::TooSoon
+        } else {
+            ResendAdmission::Accepted
         }
     }
 }
@@ -211,6 +258,9 @@ pub struct StreamTx {
     /// report that cannot give one (no sender report seen, or the RTX
     /// SSRC's, which Chrome sends in the same packet) leaves it.
     resend_rtt: Option<Duration>,
+
+    /// The last round trip the transport-wide feedback gave, with when.
+    twcc_rtt: Option<(Duration, Instant)>,
 
     /// Last time we produced a SR.
     last_sender_report: Instant,
@@ -404,6 +454,7 @@ impl StreamTx {
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
             resend_rtt: None,
+            twcc_rtt: None,
             last_sender_report: already_happened(),
             active: false,
             pending_request_keyframe: None,
@@ -515,8 +566,30 @@ impl StreamTx {
     }
 
     /// The round trip that spaces resends under the [`ResendLimit`].
+    #[cfg(test)]
     pub(crate) fn resend_rtt(&self) -> Option<Duration> {
         self.resend_rtt
+    }
+
+    /// The round trip the transport-wide feedback gave at `now` (P1-62):
+    /// it spaces resends from the first feedback on, before any receiver
+    /// report.
+    pub(crate) fn set_twcc_rtt(&mut self, rtt: Duration, now: Instant) {
+        self.twcc_rtt = Some((rtt, now));
+    }
+
+    /// The RTT that spaces resends at `now`, with where it came from: the
+    /// transport-wide feedback's within the last second, else the last
+    /// reception report's.
+    pub(crate) fn spacing_rtt(&self, now: Instant) -> Option<(Duration, ResendRttSource)> {
+        match self.twcc_rtt {
+            Some((rtt, at)) if now.saturating_duration_since(at) <= TWCC_RTT_MAX_AGE => {
+                Some((rtt, ResendRttSource::Twcc))
+            }
+            _ => self
+                .resend_rtt
+                .map(|rtt| (rtt, ResendRttSource::ReceptionReport)),
+        }
     }
 
     /// Limit how often one packet is resent on NACK, see [`ResendLimit`].
@@ -1118,20 +1191,50 @@ impl StreamTx {
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
         // Schedule all resends. They will be handled on next poll_packet
-        let rtt = self.resend_rtt();
+        let spacing_rtt = self.spacing_rtt(now);
+        let rtt = spacing_rtt.map(|(rtt, _)| rtt);
+        let source = match spacing_rtt {
+            Some((_, ResendRttSource::Twcc)) => "twcc",
+            Some((_, ResendRttSource::ReceptionReport)) => "rr",
+            None => "none",
+        };
         for seq_no in iter {
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
                 // Packet was not available in RTX cache, it has probably expired.
+                debug!(
+                    target: "str0m::rtx",
+                    ssrc = *self.ssrc,
+                    seq_no = *seq_no,
+                    outcome = "not_cached",
+                    "resend on nack"
+                );
                 continue;
             };
             let payload_size = packet.payload.len();
 
-            if let Some(limit) = &self.resend_limit
-                && !self.rtx_cache.admit_resend(seq_no, now, limit, rtt)
-            {
-                // Resent recently enough, or often enough.
-                self.stats.increase_resends_refused();
-                continue;
+            if let Some(limit) = &self.resend_limit {
+                let (admission, rank) = self.rtx_cache.admit(seq_no, now, limit, rtt);
+                let outcome = match admission {
+                    ResendAdmission::Accepted => "accepted",
+                    ResendAdmission::TooMany => "refused_too_many",
+                    ResendAdmission::TooSoon => "refused_too_soon",
+                };
+                debug!(
+                    target: "str0m::rtx",
+                    ssrc = *self.ssrc,
+                    seq_no = *seq_no,
+                    outcome,
+                    rank,
+                    spacing_ms = limit.spacing(rtt).as_millis() as u64,
+                    rtt_ms = rtt.map_or(0, |rtt| rtt.as_millis() as u64),
+                    rtt_source = source,
+                    "resend on nack"
+                );
+                if admission != ResendAdmission::Accepted {
+                    // Resent recently enough, or often enough.
+                    self.stats.increase_resends_refused();
+                    continue;
+                }
             }
 
             let resend = Resend {
@@ -1541,6 +1644,45 @@ mod test {
             reception_report(now, 44.into(), Some(Duration::from_millis(400))),
         );
         assert_eq!(stream.resend_rtt(), Some(rtt));
+    }
+
+    /// P1-62: the transport-wide feedback's round trip spaces resends from
+    /// the first feedback on, ahead of a reception report's, while it is at
+    /// most 1 s old; then the report's takes over.
+    #[test]
+    fn the_twcc_round_trip_spaces_resends_while_recent() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        assert_eq!(stream.spacing_rtt(now), None);
+        let twcc = Duration::from_millis(180);
+        stream.set_twcc_rtt(twcc, now);
+        assert_eq!(
+            stream.spacing_rtt(now + Duration::from_millis(500)),
+            Some((twcc, ResendRttSource::Twcc))
+        );
+        stream.handle_rtcp(
+            now,
+            reception_report(now, 42.into(), Some(Duration::from_millis(20))),
+        );
+        assert_eq!(
+            stream.spacing_rtt(now + Duration::from_secs(1)),
+            Some((twcc, ResendRttSource::Twcc)),
+            "the feedback's, at most 1 s old, before the report's"
+        );
+        let (rtt, source) = stream
+            .spacing_rtt(now + Duration::from_millis(1001))
+            .expect("the report's round trip");
+        assert_eq!(source, ResendRttSource::ReceptionReport);
+        assert!(
+            rtt >= Duration::from_millis(19) && rtt <= Duration::from_millis(21),
+            "{rtt:?}"
+        );
     }
 
     #[test]
