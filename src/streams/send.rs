@@ -259,10 +259,11 @@ pub struct StreamTx {
     resend_limit: Option<ResendLimit>,
 
     /// Packets NACKed that were no longer in the resend history and not
-    /// written since, with the time of their first such NACK, oldest
-    /// first, at most [`MAX_NACKS_MISSING`]. A packet written afterwards
-    /// (a late packet the application recovered from its source) leaves
-    /// it; [`StreamTx::take_nacks_lost`] takes those NACKed long enough ago.
+    /// sent since, with the time of their first such NACK, oldest first, at
+    /// most [`MAX_NACKS_MISSING`]. A packet sent afterwards (a late packet
+    /// the application recovered from its source, NACKed before it was
+    /// written or while it waited in the send queue) leaves it;
+    /// [`StreamTx::take_nacks_lost`] takes those NACKed long enough ago.
     nacks_missing: VecDeque<(SeqNo, Instant)>,
 
     /// The last round trip a reception report of the main SSRC gave. A
@@ -621,10 +622,11 @@ impl StreamTx {
     }
 
     /// The packets the receiver NACKed at `nacked_by` or before, that were
-    /// no longer in the resend history and were not written since: the
+    /// no longer in the resend history and were not sent since: the
     /// receiver cannot decode past them, so the application may ask the
-    /// source for a keyframe. A packet written after its NACK, a late
-    /// packet the application recovered from its source, is not one.
+    /// source for a keyframe. A packet sent after its NACK, a late packet
+    /// the application recovered from its source, is not one, even NACKed
+    /// again while it waited in the send queue.
     /// `nacked_by` is now less the time the application gives its source
     /// to recover a packet. Taking them forgets them.
     pub fn take_nacks_lost(&mut self, nacked_by: Instant) -> u64 {
@@ -664,11 +666,6 @@ impl StreamTx {
             csrc,
             vp8_patch,
         } = rtp;
-
-        // A packet the receiver NACKed before it was written is not lost.
-        if !self.nacks_missing.is_empty() {
-            self.nacks_missing.retain(|(missing, _)| *missing != seq_no);
-        }
 
         let first_call = self.rtp_and_wallclock.is_none();
 
@@ -976,6 +973,12 @@ impl StreamTx {
                 .send_queue
                 .pop(now)
                 .expect("head of send_queue to be there");
+            // A packet the receiver NACKed before it was sent, before or
+            // after it was written, is not lost: it gets it now (P1-71c).
+            if !self.nacks_missing.is_empty() {
+                self.nacks_missing
+                    .retain(|(missing, _)| *missing != pkt.seq_no);
+            }
             if pkt.nackable {
                 self.rtx_cache.cache_sent_packet(pkt, now);
             }
@@ -1244,8 +1247,8 @@ impl StreamTx {
         };
         for seq_no in iter {
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
-                // Packet was not available in RTX cache: it expired, or it
-                // was not written yet.
+                // Packet was not available in RTX cache: it expired, it was
+                // not written yet, or it waits in the send queue.
                 if !self
                     .nacks_missing
                     .iter()
@@ -2116,14 +2119,61 @@ mod test {
         let t0 = Instant::now();
         let mut stream = stream_with_a_hole_at_150(t0);
         nack_150(&mut stream, t0);
-        stream.write_rtp(RtpWrite::new(
-            Pt::from(96),
-            150.into(),
-            0,
-            t0 + Duration::from_millis(300),
-            &[0u8; 10][..],
-        ));
+        write_150(&mut stream, t0 + Duration::from_millis(300));
+        send_queued(&mut stream, t0 + Duration::from_millis(300));
         assert_eq!(stream.take_nacks_lost(t0 + Duration::from_secs(2)), 0);
+    }
+
+    /// Writes 150, the packet late from the source, nackable.
+    fn write_150(stream: &mut StreamTx, at: Instant) {
+        stream.write_rtp(
+            RtpWrite::new(Pt::from(96), 150.into(), 0, at, &[0u8; 10][..]).nackable(true),
+        );
+    }
+
+    /// Sends what the queue holds at `now`: out of the queue, into the
+    /// resend history.
+    fn send_queued(stream: &mut StreamTx, now: Instant) {
+        let codecs = CodecConfig::new_with_defaults();
+        let exts = ExtensionMap::standard();
+        let mut buf = vec![];
+        stream.send_queue.handle_timeout(now);
+        while stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .is_some()
+        {}
+    }
+
+    /// P1-71c (Ilimo): the receiver NACKs again a packet written but still
+    /// in the send queue (paced), not yet in the resend history: once sent,
+    /// it is not lost. Before, the NACK after its write marked it missing
+    /// for good, and the Lab18g counted 253 of 317 such packets as lost.
+    #[test]
+    fn a_nack_while_the_packet_waits_in_the_queue_is_not_a_loss_once_sent() {
+        let t0 = Instant::now();
+        let mut stream = stream_with_a_hole_at_150(t0);
+        nack_150(&mut stream, t0);
+        write_150(&mut stream, t0 + Duration::from_millis(300));
+        nack_150(&mut stream, t0 + Duration::from_millis(305));
+        assert_eq!(
+            stream.nacks_lost(t0 + Duration::from_secs(2)).count(),
+            1,
+            "queued"
+        );
+        send_queued(&mut stream, t0 + Duration::from_millis(320));
+        assert_eq!(stream.take_nacks_lost(t0 + Duration::from_secs(2)), 0);
+    }
+
+    /// P1-71c (Ilimo): a packet written but never sent (the queue cleared)
+    /// stays lost: the receiver never gets it.
+    #[test]
+    fn a_packet_written_but_never_sent_stays_lost() {
+        let t0 = Instant::now();
+        let mut stream = stream_with_a_hole_at_150(t0);
+        nack_150(&mut stream, t0);
+        write_150(&mut stream, t0 + Duration::from_millis(300));
+        stream.send_queue.clear();
+        assert_eq!(stream.take_nacks_lost(t0 + Duration::from_secs(2)), 1);
     }
 
     /// P1-71b (Ilimo): the receiver NACKs a missing packet several times;
