@@ -81,6 +81,11 @@ impl ReceiverRegister {
         self.nack.accepts(seq)
     }
 
+    /// Names the stream in the journal of its NACKs (P1-71c).
+    pub fn set_ssrc(&mut self, ssrc: u32) {
+        self.nack.set_ssrc(ssrc);
+    }
+
     /// Mark `seq` as present without counting it as received: it was rebuilt from redundancy
     /// (RFC 2198 RED) rather than arriving on the wire. It will no longer be NACKed or accepted
     /// as new, while `count` (and thus the reception report loss) still reflects wire loss.
@@ -93,7 +98,7 @@ impl ReceiverRegister {
             self.first = Some(seq);
         }
 
-        let new = self.nack.update(seq);
+        let new = self.nack.update_at(seq, Some(arrival));
 
         if new {
             self.count += 1;
@@ -139,7 +144,9 @@ impl ReceiverRegister {
     }
 
     pub fn clear(&mut self, max_seq_no: Option<SeqNo>) {
+        let ssrc = self.nack.ssrc();
         self.nack = NackRegister::new(max_seq_no);
+        self.nack.set_ssrc(ssrc);
         self.count = 0;
         self.first = None;
         self.time_point_prior = None;

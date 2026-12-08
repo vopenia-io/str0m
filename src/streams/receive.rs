@@ -382,9 +382,12 @@ impl StreamRx {
             return header.sequence_number(self.register_rtx.as_ref().map(|r| r.max_seq()));
         }
 
-        let register = self
-            .register
-            .get_or_insert_with(|| ReceiverRegister::new(max_seq_lookup(header.ssrc)));
+        let ssrc = *self.ssrc;
+        let register = self.register.get_or_insert_with(|| {
+            let mut register = ReceiverRegister::new(max_seq_lookup(header.ssrc));
+            register.set_ssrc(ssrc);
+            register
+        });
 
         // If the user has called `reset_seq_no`, this is the time to handle it, but only
         // if the incoming packet is for main (not repair).

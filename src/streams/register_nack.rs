@@ -12,6 +12,11 @@ const MAX_MISSING: usize = 1_000;
 /// loss to repair.
 const MAX_SEQ_AGE: u64 = 16_384;
 
+/// The target of the journal of a receiver's NACKs (P1-71c, Ilimo): a debug
+/// line per NACK sent, per packet arriving after its NACKs, per packet given
+/// up.
+const JOURNAL: &str = "str0m::nack_rx";
+
 /// How long a missing packet is NACKed and accepted, by default.
 pub const DEFAULT_NACK_WINDOW: Duration = Duration::from_secs(1);
 
@@ -127,6 +132,8 @@ pub struct NackRegister {
     max: Option<SeqNo>,
     /// Missing packets, in sequence order.
     missing: VecDeque<Missing>,
+    /// The stream's SSRC, for the journal.
+    ssrc: u32,
 }
 
 struct NackIterator<'a> {
@@ -134,18 +141,43 @@ struct NackIterator<'a> {
     pending: Option<&'a mut Missing>,
     now: Instant,
     policy: NackPolicy,
+    ssrc: u32,
+}
+
+/// Journals a NACK of `m`, just counted.
+fn journal_nack(ssrc: u32, m: &Missing) {
+    debug!(
+        target: JOURNAL,
+        ssrc,
+        seq_no = *m.seq,
+        attempt = m.nack_count,
+        "nack sent"
+    );
+}
+
+/// Journals `m` given up, for `why`.
+fn journal_given_up(ssrc: u32, m: &Missing, why: &'static str) {
+    debug!(
+        target: JOURNAL,
+        ssrc,
+        seq_no = *m.seq,
+        nacks = m.nack_count,
+        why,
+        "missing packet given up"
+    );
 }
 
 impl<'a> Iterator for NackIterator<'a> {
     type Item = NackEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (now, policy) = (self.now, self.policy);
+        let (now, policy, ssrc) = (self.now, self.policy, self.ssrc);
         let first = match self.pending.take() {
             Some(m) => m,
             None => self.missing.find(|m| m.needs_nack(now, &policy))?,
         };
         first.nacked(now);
+        journal_nack(ssrc, first);
         let pid = *first.seq;
         let mut entry = NackEntry {
             pid: pid as u16,
@@ -161,6 +193,7 @@ impl<'a> Iterator for NackIterator<'a> {
                 break;
             }
             m.nacked(now);
+            journal_nack(ssrc, m);
             entry.blp |= 1 << (offset - 1);
         }
         Some(entry)
@@ -175,7 +208,18 @@ impl NackRegister {
         NackRegister {
             max: max_seq_no,
             missing: VecDeque::new(),
+            ssrc: 0,
         }
+    }
+
+    /// Names the stream in the journal.
+    pub fn set_ssrc(&mut self, ssrc: u32) {
+        self.ssrc = ssrc;
+    }
+
+    /// The stream named in the journal.
+    pub fn ssrc(&self) -> u32 {
+        self.ssrc
     }
 
     fn missing_index(&self, seq: SeqNo) -> Result<usize, usize> {
@@ -191,6 +235,12 @@ impl NackRegister {
     }
 
     pub fn update(&mut self, seq: SeqNo) -> bool {
+        self.update_at(seq, None)
+    }
+
+    /// [`Self::update`] for a packet that arrived `now`: a missing packet
+    /// arriving after its NACKs is journaled with how long after the first.
+    pub fn update_at(&mut self, seq: SeqNo, now: Option<Instant>) -> bool {
         let Some(max) = self.max else {
             // automatically pick up the first seq number
             self.max = Some(seq);
@@ -201,7 +251,21 @@ impl NackRegister {
             // A late packet or a retransmission is new while it is missing.
             return match self.missing_index(seq) {
                 Ok(i) => {
-                    self.missing.remove(i);
+                    if let Some(m) = self.missing.remove(i)
+                        && m.nack_count > 0
+                    {
+                        let after = now
+                            .zip(m.since)
+                            .map(|(now, since)| now.saturating_duration_since(since).as_millis());
+                        debug!(
+                            target: JOURNAL,
+                            ssrc = self.ssrc,
+                            seq_no = *m.seq,
+                            nacks = m.nack_count,
+                            after_first_nack_ms = after,
+                            "missing packet repaired"
+                        );
+                    }
                     true
                 }
                 Err(_) => false,
@@ -218,6 +282,9 @@ impl NackRegister {
                     self.missing.len()
                 );
             }
+            for m in &self.missing {
+                journal_given_up(self.ssrc, m, "seq_jump");
+            }
             self.missing.clear();
         } else {
             let first = (*seq).saturating_sub(MAX_MISSING as u64).max(*max + 1);
@@ -233,6 +300,7 @@ impl NackRegister {
                 break;
             }
             trace!("Seq no {} missing after {} attempts", m.seq, m.nack_count);
+            journal_given_up(self.ssrc, m, "too_old");
             self.missing.pop_front();
         }
 
@@ -252,6 +320,7 @@ impl NackRegister {
         now: Instant,
         policy: &NackPolicy,
     ) -> Option<impl Iterator<Item = Nack>> {
+        let ssrc = self.ssrc;
         for m in self.missing.iter_mut() {
             m.since.get_or_insert(now);
         }
@@ -259,6 +328,7 @@ impl NackRegister {
             let expired = m.expired(now, policy);
             if expired {
                 trace!("Seq no {} missing after {} attempts", m.seq, m.nack_count);
+                journal_given_up(ssrc, m, "window");
             }
             !expired
         });
@@ -272,6 +342,7 @@ impl NackRegister {
                 pending: None,
                 now,
                 policy: *policy,
+                ssrc,
             })
             .into_iter()
             .map(|reports| {
@@ -297,6 +368,90 @@ mod test {
     use std::time::{Duration, Instant};
 
     use super::{NackPolicy, NackRegister};
+
+    /// A writer the test reads back.
+    #[derive(Clone, Default)]
+    struct Journal(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Journal {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut journal) = self.0.lock() {
+                journal.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// P1-71c (Ilimo): a receiver's NACKs are journaled under their own
+    /// target, `str0m::nack_rx`: a line per NACK sent, then one when the
+    /// packet arrives after them, or when it is given up.
+    #[test]
+    fn nacks_repairs_and_give_ups_are_journaled() {
+        let journal = Journal::default();
+        let writer = journal.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("str0m::nack_rx=debug")
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let now = Instant::now();
+            let policy = NackPolicy::STR0M;
+            let mut reg = NackRegister::new(None);
+            reg.set_ssrc(42);
+            reg.update(10.into());
+            reg.update(13.into()); // 11 and 12 missing
+            let sent = reg
+                .nack_reports(now, &policy)
+                .map_or(0, |nacks| nacks.count());
+            assert_eq!(sent, 1, "one NACK for both");
+            reg.update_at(11.into(), Some(now + Duration::from_millis(40)));
+            for round in 1..=4u32 {
+                let at = now + Duration::from_millis(33) * round;
+                let _ = reg.nack_reports(at, &policy).map(|nacks| nacks.count());
+            }
+            let _ = reg
+                .nack_reports(now + Duration::from_secs(2), &policy)
+                .map(|nacks| nacks.count());
+        });
+        let text = journal
+            .0
+            .lock()
+            .map(|journal| String::from_utf8_lossy(&journal).into_owned())
+            .unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let has = |words: &[&str]| lines.iter().any(|l| words.iter().all(|w| l.contains(w)));
+        assert!(
+            has(&["nack sent", "ssrc=42", "seq_no=11", "attempt=1"]),
+            "{text}"
+        );
+        assert!(
+            has(&["nack sent", "ssrc=42", "seq_no=12", "attempt=5"]),
+            "{text}"
+        );
+        assert!(
+            has(&[
+                "missing packet repaired",
+                "seq_no=11",
+                "nacks=1",
+                "after_first_nack_ms=40"
+            ]),
+            "{text}"
+        );
+        assert!(
+            has(&["missing packet given up", "seq_no=12", "nacks=5"]),
+            "{text}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("repaired")).count(),
+            1,
+            "{text}"
+        );
+        assert!(lines.iter().all(|l| l.contains("str0m::nack_rx")), "{text}");
+    }
 
     /// `update(seq)` says new or not, and the window then starts at `start`:
     /// the first missing packet, or the highest one when none is.
