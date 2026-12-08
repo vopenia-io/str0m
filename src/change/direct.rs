@@ -291,6 +291,18 @@ impl<'a> DirectApi<'a> {
         self.rtc.session.streams.stream_rx(ssrc)
     }
 
+    /// Set how every receive stream NACKs a missing packet, see
+    /// [`NackPolicy`][crate::rtp::NackPolicy]: the streams there are, and the
+    /// ones created from now on. [`RtcConfig::set_nack_policy`][crate::RtcConfig::set_nack_policy]
+    /// sets the first one.
+    ///
+    /// A peer that only receives can follow the round trip time this way, for
+    /// instance [`Rtc::nominated_pair_rtt`] with
+    /// [`NackPolicy::chrome_like`][crate::rtp::NackPolicy::chrome_like].
+    pub fn set_nack_policy(&mut self, policy: crate::rtp::NackPolicy) {
+        self.rtc.session.streams.set_nack_policy(policy);
+    }
+
     /// Obtain a recv stream by looking it up via mid/rid.
     pub fn stream_rx_by_mid(&mut self, mid: Mid, rid: Option<Rid>) -> Option<&mut StreamRx> {
         let midrid = MidRid(mid, rid);

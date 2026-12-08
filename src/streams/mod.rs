@@ -285,9 +285,13 @@ impl Streams {
         }
     }
 
-    /// How receive streams created from now on NACK a missing packet.
+    /// How receive streams NACK a missing packet: the ones there are, and the
+    /// ones created from now on.
     pub(crate) fn set_nack_policy(&mut self, policy: NackPolicy) {
         self.nack_policy = policy;
+        for stream in self.streams_rx.values_mut() {
+            stream.set_nack_policy(policy);
+        }
     }
 
     pub(crate) fn map_dynamic_by_rid(

@@ -259,6 +259,11 @@ impl StreamRx {
         self.nack_policy = policy;
     }
 
+    /// How this stream NACKs a missing packet.
+    pub fn nack_policy(&self) -> NackPolicy {
+        self.nack_policy
+    }
+
     /// Suppress NACK sending.
     ///
     /// Normally NACK is disabled by not having an RTX SSRC set. In some situations it might be

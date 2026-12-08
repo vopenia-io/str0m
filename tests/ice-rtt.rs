@@ -1,8 +1,10 @@
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use netem::NetemConfig;
-use str0m::RtcError;
+use str0m::media::MediaKind;
+use str0m::rtp::NackPolicy;
+use str0m::{Rtc, RtcError};
 
 mod common;
 use common::{Peer, TestRtc, init_crypto_default, init_log, progress};
@@ -71,4 +73,29 @@ pub fn the_nominated_pair_rtt_is_known_and_follows_the_path() -> Result<(), RtcE
     );
 
     Ok(())
+}
+
+/// The session-wide NACK policy reaches the receive streams there are and the
+/// ones created afterwards, so that it can follow the round trip time.
+#[test]
+pub fn the_nack_policy_reaches_every_receive_stream() {
+    let mut rtc = Rtc::builder().build(Instant::now());
+    let mut api = rtc.direct_api();
+    let mid = "v".into();
+    api.declare_media(mid, MediaKind::Video);
+
+    let before = api
+        .expect_stream_rx(1.into(), None, mid, None)
+        .nack_policy();
+    assert_eq!(before, NackPolicy::STR0M);
+
+    let policy = NackPolicy::chrome_like(Duration::from_millis(80));
+    api.set_nack_policy(policy);
+    let existing = api.stream_rx(&1.into()).map(|s| s.nack_policy());
+    assert_eq!(existing, Some(policy));
+
+    let created = api
+        .expect_stream_rx(2.into(), None, mid, None)
+        .nack_policy();
+    assert_eq!(created, policy);
 }
