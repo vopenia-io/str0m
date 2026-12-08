@@ -1066,9 +1066,11 @@ impl StreamTx {
         #[allow(clippy::unnecessary_operation)]
         'outer: {
             if !self.ssrc.is_probe() && self.padding > MIN_SPURIOUS_PADDING_SIZE {
-                // Find a historic packet that is smaller than this max size. The max size
-                // is a headroom since we can accept slightly larger padding than asked for.
-                let max_size = (self.padding * 2).min(self.mtu_warn - MAX_RTP_OVERHEAD);
+                // Find a historic packet no larger than the padding still asked for. Up
+                // to twice it, as before, a probe paced by its owner sent close to twice
+                // its rate on every tick (Ilimo P1-72: 2.6 Mbit/s for a 1.32 Mbit/s aim),
+                // and its own queue judged it. What a resend leaves goes out blank.
+                let max_size = self.padding.min(self.mtu_warn - MAX_RTP_OVERHEAD);
 
                 let Some(pkt) = self.rtx_cache.get_cached_packet_smaller_than(max_size) else {
                     // Couldn't find spurious packet, try a blank packet instead.
