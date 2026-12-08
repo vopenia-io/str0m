@@ -254,6 +254,10 @@ pub struct StreamTx {
     /// The limit on resends of one packet, none by default.
     resend_limit: Option<ResendLimit>,
 
+    /// Packets NACKed that were no longer in the resend history, since
+    /// [`StreamTx::take_nacks_not_cached`] last took them.
+    nacks_not_cached: u64,
+
     /// The last round trip a reception report of the main SSRC gave. A
     /// report that cannot give one (no sender report seen, or the RTX
     /// SSRC's, which Chrome sends in the same packet) leaves it.
@@ -453,6 +457,7 @@ impl StreamTx {
             rtx_cache: RtxCache::new(DEFAULT_RTX_CACHE_PACKETS, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
+            nacks_not_cached: 0,
             resend_rtt: None,
             twcc_rtt: None,
             last_sender_report: already_happened(),
@@ -596,6 +601,14 @@ impl StreamTx {
     /// `None`, the default, answers every NACK.
     pub fn set_resend_limit(&mut self, limit: Option<ResendLimit>) {
         self.resend_limit = limit;
+    }
+
+    /// The packets the receiver NACKed that were no longer in the resend
+    /// history, since the last call: it cannot decode past them, so the
+    /// application may ask the source for a keyframe. Taking the count
+    /// resets it.
+    pub fn take_nacks_not_cached(&mut self) -> u64 {
+        std::mem::take(&mut self.nacks_not_cached)
     }
 
     /// Set whether this stream is unpaced or not.
@@ -1201,6 +1214,7 @@ impl StreamTx {
         for seq_no in iter {
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
                 // Packet was not available in RTX cache, it has probably expired.
+                self.nacks_not_cached += 1;
                 debug!(
                     target: "str0m::rtx",
                     ssrc = *self.ssrc,
@@ -1980,5 +1994,30 @@ mod test {
                 .get_cached_packet_by_seq_no((4_999 - back).into())
                 .is_some()
         );
+    }
+
+    /// P1-71b (Ilimo): a NACKed packet no longer in the resend history is
+    /// counted, for the application to ask the source for a keyframe: the
+    /// receiver cannot decode past it otherwise. A packet still cached is
+    /// resent and not counted; taking the count resets it.
+    #[test]
+    fn a_nack_for_a_packet_not_cached_is_counted_until_taken() {
+        let now = Instant::now();
+        let mut stream = stream();
+        for seq_no in 100..200 {
+            stream
+                .rtx_cache
+                .cache_sent_packet(sent_packet(seq_no, now), now);
+        }
+        assert_eq!(stream.take_nacks_not_cached(), 0);
+        // 50 and 51 (blp bit 0) were never cached, 150 is.
+        let nacks = [
+            NackEntry { pid: 50, blp: 0b1 },
+            NackEntry { pid: 150, blp: 0 },
+        ];
+        stream.handle_nack(nacks.into_iter(), now);
+        assert_eq!(stream.take_nacks_not_cached(), 2);
+        assert_eq!(stream.take_nacks_not_cached(), 0, "taken");
+        assert_eq!(stream.resends.len(), 1, "150 is resent");
     }
 }
