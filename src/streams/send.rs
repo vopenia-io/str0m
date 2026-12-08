@@ -180,6 +180,10 @@ impl StreamTxQueueInfo for QueueSnapshot {
     }
 }
 
+/// Packets NACKed and missing that a stream remembers, at most: the oldest
+/// go first (P1-71b).
+const MAX_NACKS_MISSING: usize = 1_000;
+
 /// Outgoing encoded stream.
 ///
 /// A stream is a primary SSRC + optional RTX SSRC.
@@ -254,9 +258,12 @@ pub struct StreamTx {
     /// The limit on resends of one packet, none by default.
     resend_limit: Option<ResendLimit>,
 
-    /// Packets NACKed that were no longer in the resend history, since
-    /// [`StreamTx::take_nacks_not_cached`] last took them.
-    nacks_not_cached: u64,
+    /// Packets NACKed that were no longer in the resend history and not
+    /// written since, with the time of their first such NACK, oldest
+    /// first, at most [`MAX_NACKS_MISSING`]. A packet written afterwards
+    /// (a late packet the application recovered from its source) leaves
+    /// it; [`StreamTx::take_nacks_lost`] takes those NACKed long enough ago.
+    nacks_missing: VecDeque<(SeqNo, Instant)>,
 
     /// The last round trip a reception report of the main SSRC gave. A
     /// report that cannot give one (no sender report seen, or the RTX
@@ -457,7 +464,7 @@ impl StreamTx {
             rtx_cache: RtxCache::new(DEFAULT_RTX_CACHE_PACKETS, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
-            nacks_not_cached: 0,
+            nacks_missing: VecDeque::new(),
             resend_rtt: None,
             twcc_rtt: None,
             last_sender_report: already_happened(),
@@ -603,12 +610,21 @@ impl StreamTx {
         self.resend_limit = limit;
     }
 
-    /// The packets the receiver NACKed that were no longer in the resend
-    /// history, since the last call: it cannot decode past them, so the
-    /// application may ask the source for a keyframe. Taking the count
-    /// resets it.
-    pub fn take_nacks_not_cached(&mut self) -> u64 {
-        std::mem::take(&mut self.nacks_not_cached)
+    /// The packets the receiver NACKed at `nacked_by` or before, that were
+    /// no longer in the resend history and were not written since: the
+    /// receiver cannot decode past them, so the application may ask the
+    /// source for a keyframe. A packet written after its NACK, a late
+    /// packet the application recovered from its source, is not one.
+    /// `nacked_by` is now less the time the application gives its source
+    /// to recover a packet. Taking them forgets them.
+    pub fn take_nacks_lost(&mut self, nacked_by: Instant) -> u64 {
+        let lost = self
+            .nacks_missing
+            .iter()
+            .take_while(|(_, at)| *at <= nacked_by)
+            .count();
+        self.nacks_missing.drain(..lost);
+        lost as u64
     }
 
     /// Set whether this stream is unpaced or not.
@@ -638,6 +654,11 @@ impl StreamTx {
             csrc,
             vp8_patch,
         } = rtp;
+
+        // A packet the receiver NACKed before it was written is not lost.
+        if !self.nacks_missing.is_empty() {
+            self.nacks_missing.retain(|(missing, _)| *missing != seq_no);
+        }
 
         let first_call = self.rtp_and_wallclock.is_none();
 
@@ -1213,8 +1234,18 @@ impl StreamTx {
         };
         for seq_no in iter {
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
-                // Packet was not available in RTX cache, it has probably expired.
-                self.nacks_not_cached += 1;
+                // Packet was not available in RTX cache: it expired, or it
+                // was not written yet.
+                if !self
+                    .nacks_missing
+                    .iter()
+                    .any(|(missing, _)| *missing == seq_no)
+                {
+                    if self.nacks_missing.len() >= MAX_NACKS_MISSING {
+                        self.nacks_missing.pop_front();
+                    }
+                    self.nacks_missing.push_back((seq_no, now));
+                }
                 debug!(
                     target: "str0m::rtx",
                     ssrc = *self.ssrc,
@@ -1996,28 +2027,81 @@ mod test {
         );
     }
 
-    /// P1-71b (Ilimo): a NACKed packet no longer in the resend history is
-    /// counted, for the application to ask the source for a keyframe: the
-    /// receiver cannot decode past it otherwise. A packet still cached is
-    /// resent and not counted; taking the count resets it.
-    #[test]
-    fn a_nack_for_a_packet_not_cached_is_counted_until_taken() {
-        let now = Instant::now();
+    /// Caches 100 to 199 but 150, a hole: the packet the source lost on
+    /// the way in, which the receiver NACKs.
+    fn stream_with_a_hole_at_150(now: Instant) -> StreamTx {
         let mut stream = stream();
-        for seq_no in 100..200 {
+        for seq_no in (100..200).filter(|s| *s != 150) {
             stream
                 .rtx_cache
                 .cache_sent_packet(sent_packet(seq_no, now), now);
         }
-        assert_eq!(stream.take_nacks_not_cached(), 0);
-        // 50 and 51 (blp bit 0) were never cached, 150 is.
+        stream
+    }
+
+    fn nack_150(stream: &mut StreamTx, at: Instant) {
+        stream.handle_nack([NackEntry { pid: 150, blp: 0 }].into_iter(), at);
+    }
+
+    /// P1-71b (Ilimo): a NACKed packet no longer in the resend history and
+    /// never written since is lost for the receiver, once NACKed before the
+    /// time the application gives: it cannot decode past it, and the
+    /// application may ask the source for a keyframe. Taking them resets
+    /// them; a packet still cached is resent and not counted.
+    #[test]
+    fn a_nack_for_a_packet_never_written_is_lost_once_old_enough() {
+        let t0 = Instant::now();
+        let mut stream = stream_with_a_hole_at_150(t0);
+        assert_eq!(stream.take_nacks_lost(t0), 0);
+        // 50 and 51 (blp bit 0) long gone, 150 never written, 160 cached.
         let nacks = [
             NackEntry { pid: 50, blp: 0b1 },
             NackEntry { pid: 150, blp: 0 },
+            NackEntry { pid: 160, blp: 0 },
         ];
-        stream.handle_nack(nacks.into_iter(), now);
-        assert_eq!(stream.take_nacks_not_cached(), 2);
-        assert_eq!(stream.take_nacks_not_cached(), 0, "taken");
-        assert_eq!(stream.resends.len(), 1, "150 is resent");
+        stream.handle_nack(nacks.into_iter(), t0);
+        assert_eq!(
+            stream.take_nacks_lost(t0 - Duration::from_millis(1)),
+            0,
+            "NACKed after the time given: not yet"
+        );
+        assert_eq!(stream.take_nacks_lost(t0), 3);
+        assert_eq!(
+            stream.take_nacks_lost(t0 + Duration::from_secs(1)),
+            0,
+            "taken"
+        );
+        assert_eq!(stream.resends.len(), 1, "160 is resent");
+    }
+
+    /// P1-71b (Ilimo): a packet NACKed before it was written, the source's
+    /// late packet recovered on the way in, is not lost: the receiver gets
+    /// it when it is written.
+    #[test]
+    fn a_nack_for_a_packet_written_later_is_not_lost() {
+        let t0 = Instant::now();
+        let mut stream = stream_with_a_hole_at_150(t0);
+        nack_150(&mut stream, t0);
+        stream.write_rtp(RtpWrite::new(
+            Pt::from(96),
+            150.into(),
+            0,
+            t0 + Duration::from_millis(300),
+            &[0u8; 10][..],
+        ));
+        assert_eq!(stream.take_nacks_lost(t0 + Duration::from_secs(2)), 0);
+    }
+
+    /// P1-71b (Ilimo): the receiver NACKs a missing packet several times;
+    /// it is lost once, from its first NACK.
+    #[test]
+    fn a_packet_nacked_again_is_lost_once_from_its_first_nack() {
+        let t0 = Instant::now();
+        let mut stream = stream_with_a_hole_at_150(t0);
+        for ms in [0, 40, 80, 120] {
+            nack_150(&mut stream, t0 + Duration::from_millis(ms));
+        }
+        assert_eq!(stream.take_nacks_lost(t0), 1);
+        assert_eq!(stream.take_nacks_lost(t0 + Duration::from_secs(1)), 0);
     }
 }
