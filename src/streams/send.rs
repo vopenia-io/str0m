@@ -610,6 +610,16 @@ impl StreamTx {
         self.resend_limit = limit;
     }
 
+    /// The sequence numbers [`StreamTx::take_nacks_lost`] would take at
+    /// `nacked_by`, oldest NACK first, without taking them (P1-71c): for an
+    /// application that logs which packets were lost.
+    pub fn nacks_lost(&self, nacked_by: Instant) -> impl Iterator<Item = SeqNo> + '_ {
+        self.nacks_missing
+            .iter()
+            .take_while(move |(_, at)| *at <= nacked_by)
+            .map(|(seq_no, _)| *seq_no)
+    }
+
     /// The packets the receiver NACKed at `nacked_by` or before, that were
     /// no longer in the resend history and were not written since: the
     /// receiver cannot decode past them, so the application may ask the
@@ -2072,6 +2082,30 @@ mod test {
             "taken"
         );
         assert_eq!(stream.resends.len(), 1, "160 is resent");
+    }
+
+    /// P1-71c (Ilimo): the numbers lost are read without being taken, the
+    /// same ones and as many as `take_nacks_lost` then takes.
+    #[test]
+    fn the_numbers_lost_are_read_without_being_taken() {
+        let t0 = Instant::now();
+        let mut stream = stream_with_a_hole_at_150(t0);
+        let nacks = [
+            NackEntry { pid: 50, blp: 0b1 },
+            NackEntry { pid: 150, blp: 0 },
+        ];
+        stream.handle_nack(nacks.into_iter(), t0);
+        nack_150(&mut stream, t0 + Duration::from_millis(500));
+        let early: Vec<u64> = stream
+            .nacks_lost(t0 - Duration::from_millis(1))
+            .map(|seq_no| *seq_no)
+            .collect();
+        assert_eq!(early, Vec::<u64>::new());
+        let lost: Vec<u64> = stream.nacks_lost(t0).map(|seq_no| *seq_no).collect();
+        assert_eq!(lost, vec![50, 51, 150]);
+        assert_eq!(stream.nacks_lost(t0).count(), 3, "read twice, still there");
+        assert_eq!(stream.take_nacks_lost(t0), 3);
+        assert_eq!(stream.nacks_lost(t0 + Duration::from_secs(1)).count(), 0);
     }
 
     /// P1-71b (Ilimo): a packet NACKed before it was written, the source's
