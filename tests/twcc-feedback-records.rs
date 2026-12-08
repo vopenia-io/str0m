@@ -133,6 +133,50 @@ pub fn requested_padding_goes_out() -> Result<(), RtcError> {
     Ok(())
 }
 
+/// Ilimo P1-72: the padding bytes a stream counts are what went out, not
+/// what was asked for: at least the padding asked, never more than the
+/// packets that left (headers and SRTP tag included).
+#[test]
+pub fn the_padding_counted_is_what_went_out() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+    let (mut l, mut r) = pair()?;
+    send(&mut l, &mut r, 1, 10)?;
+    drain(&mut l);
+    let ssrc: Ssrc = SSRC.into();
+    let before = l
+        .direct_api()
+        .stream_tx(&ssrc)
+        .unwrap()
+        .padding_bytes_sent();
+    assert!(
+        l.direct_api()
+            .stream_tx(&ssrc)
+            .unwrap()
+            .request_padding(6000)
+    );
+    let until = l.last + Duration::from_millis(300);
+    while l.last < until {
+        progress(&mut l, &mut r)?;
+    }
+    let left: usize = drain(&mut l).iter().map(|r| r.size).sum();
+    let counted = l
+        .direct_api()
+        .stream_tx(&ssrc)
+        .unwrap()
+        .padding_bytes_sent()
+        - before;
+    assert!(
+        counted >= 5000,
+        "{counted} padding bytes counted for 6000 asked"
+    );
+    assert!(
+        counted <= left as u64,
+        "{counted} padding bytes counted, {left} bytes left on the wire"
+    );
+    Ok(())
+}
+
 /// Ilimo P1-52: the size in a feedback record is the packet as it leaves,
 /// headers and SRTP tag included, as libwebrtc counts it. With the payload
 /// alone, a resend used as padding of a tiny packet counted for almost

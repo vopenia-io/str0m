@@ -241,6 +241,10 @@ pub struct StreamTx {
     /// Requested padding, that has not been turned into packets yet.
     padding: usize,
 
+    /// Payload bytes sent as padding since the stream was created: resends
+    /// used as padding and padding-only packets, what really went out.
+    padding_sent: u64,
+
     /// Dummy packet for resends. Used between poll_packet and poll_packet_padding
     blank_packet: RtpPacket,
 
@@ -449,6 +453,7 @@ impl StreamTx {
             unpaced: None,
             resends: VecDeque::new(),
             padding: 0,
+            padding_sent: 0,
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(DEFAULT_RTX_CACHE_PACKETS, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
@@ -1079,6 +1084,7 @@ impl StreamTx {
                 let seq_no = self.seq_no_rtx.inc();
 
                 self.padding = self.padding.saturating_sub(pkt.payload.len());
+                self.padding_sent += pkt.payload.len() as u64;
 
                 return Some(NextPacket {
                     kind: NextPacketKind::Resend(orig_seq_no),
@@ -1110,6 +1116,7 @@ impl StreamTx {
             len
         };
         self.padding = self.padding.saturating_sub(charged_len);
+        self.padding_sent += len as u64;
 
         Some(NextPacket {
             kind: NextPacketKind::Blank(len as u8),
@@ -1449,6 +1456,15 @@ impl StreamTx {
     pub fn request_padding(&mut self, bytes: usize) -> bool {
         self.generate_padding(bytes);
         self.padding_enabled()
+    }
+
+    /// Payload bytes sent as padding on this stream since it was created:
+    /// resends used as padding and padding-only packets, what really went
+    /// out, not what was asked for. A resend can be larger than the padding
+    /// left: an application pacing its probes on what it asked for would
+    /// send more than it meant to (Ilimo P1-72).
+    pub fn padding_bytes_sent(&self) -> u64 {
+        self.padding_sent
     }
 
     pub(crate) fn generate_padding(&mut self, padding: usize) {
