@@ -1405,6 +1405,17 @@ impl Rtc {
         self.ice.state().is_connected() && self.dtls_connected && self.session.is_connected()
     }
 
+    /// Round trip time of the last successful STUN binding transaction on the
+    /// nominated candidate pair, `None` before the first one.
+    ///
+    /// Unlike the RTCP-based round trip times, this one is known on a peer that
+    /// only receives media: the ICE agent keeps checking the nominated pair.
+    /// It is the value of [`stats::CandidatePairStats::current_round_trip_time`],
+    /// without having to enable the stats.
+    pub fn nominated_pair_rtt(&self) -> Option<std::time::Duration> {
+        self.ice.nominated_pair_rtt()
+    }
+
     /// Make changes to the Rtc session via SDP.
     ///
     /// ```no_run
