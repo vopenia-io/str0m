@@ -196,3 +196,55 @@ pub fn padding_resent_from_tiny_packets_counts_its_headers() -> Result<(), RtcEr
     );
     Ok(())
 }
+
+/// Ilimo P1-84: what a padding request sends, as it leaves.
+fn padding_sent(l: &mut TestRtc, r: &mut TestRtc, requests: &[usize]) -> Result<usize, RtcError> {
+    let ssrc: Ssrc = SSRC.into();
+    drain(l);
+    for bytes in requests {
+        let padded = l
+            .direct_api()
+            .stream_tx(&ssrc)
+            .unwrap()
+            .request_padding(*bytes);
+        assert!(padded);
+        let until = l.last + Duration::from_millis(20);
+        while l.last < until {
+            progress(l, r)?;
+        }
+    }
+    let until = l.last + Duration::from_millis(300);
+    while l.last < until {
+        progress(l, r)?;
+    }
+    Ok(drain(l).iter().map(|r| r.size).sum())
+}
+
+/// Ilimo P1-84: a padding request is charged at the size of the packets as
+/// they leave, headers and SRTP tag included, as the transport-wide
+/// feedback counts them; it was charged at their payload.
+#[test]
+pub fn requested_padding_goes_out_at_its_size() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+    let (mut l, mut r) = pair()?;
+    send(&mut l, &mut r, 1, 10)?;
+    let bytes = padding_sent(&mut l, &mut r, &[6000])?;
+    assert!((5400..=6600).contains(&bytes), "{bytes} bytes for 6000");
+    Ok(())
+}
+
+/// Ilimo P1-84, a logged probe: Ilimo asks for its probe 20 ms at a time,
+/// a few hundred bytes. A resend could weigh twice what was left, a cached
+/// 1000-byte packet for 600 asked, and the probe went out at 1.7 times its
+/// aim. The last resend is now bounded by what is left.
+#[test]
+pub fn padding_asked_in_small_requests_goes_out_at_its_size() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+    let (mut l, mut r) = pair()?;
+    send(&mut l, &mut r, 1, 10)?;
+    let bytes = padding_sent(&mut l, &mut r, &[600; 10])?;
+    assert!((5400..=6600).contains(&bytes), "{bytes} bytes for 10 x 600");
+    Ok(())
+}

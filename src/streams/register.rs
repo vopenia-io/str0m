@@ -280,6 +280,17 @@ mod test {
 
     use crate::streams::register::{ReceiverRegister, expected, packets_lost};
 
+    /// Ilimo P1-84: more packets received than expected over an interval
+    /// (late ones, duplicates) is no loss, as RFC 3550 A.3 says; the
+    /// negative ratio wrapped to about 255, all but every packet lost.
+    #[test]
+    fn more_received_than_expected_is_no_loss() {
+        let mut register = ReceiverRegister::new(None);
+        assert_eq!(register.fraction_lost(100, 100), 0);
+        assert_eq!(register.fraction_lost(110, 112), 0);
+        assert_eq!(register.fraction_lost(120, 117), 128);
+    }
+
     #[test]
     fn jitter_at_0() {
         let mut r = ReceiverRegister::new(None);
