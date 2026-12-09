@@ -234,7 +234,9 @@ impl ReceiverRegister {
 
         let lost_interval = expected_interval - received_interval;
 
-        let lost = if expected_interval == 0 || lost_interval == 0 {
+        // More received than expected (late packets, duplicates) is no loss, as
+        // RFC 3550 A.3 says; the negative ratio wrapped to about 255 (Ilimo P1-84).
+        let lost = if expected_interval <= 0 || lost_interval <= 0 {
             0
         } else {
             (lost_interval << 8) / expected_interval

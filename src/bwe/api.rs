@@ -109,4 +109,11 @@ impl<'a> Bwe<'a> {
     pub fn last_sent_seq(&self) -> Option<u64> {
         self.0.session.last_twcc_seq_sent()
     }
+
+    /// The bytes of every packet registered for the transport-wide feedback
+    /// so far, as they left: headers and SRTP tag included, padding and
+    /// resends too (Ilimo P1-84). A prober counts what it sent with it.
+    pub fn bytes_registered(&self) -> u64 {
+        self.0.session.twcc_bytes_registered()
+    }
 }

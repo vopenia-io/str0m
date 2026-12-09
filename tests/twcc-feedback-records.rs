@@ -248,3 +248,20 @@ pub fn padding_asked_in_small_requests_goes_out_at_its_size() -> Result<(), RtcE
     assert!((5400..=6600).contains(&bytes), "{bytes} bytes for 10 x 600");
     Ok(())
 }
+
+/// Ilimo P1-84: the bytes registered for the transport-wide feedback, as
+/// the packets leave, for a prober to count what it sent.
+#[test]
+pub fn bytes_registered_are_the_packets_as_they_leave() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+    let (mut l, mut r) = pair()?;
+    let before = l.rtc.bwe().bytes_registered();
+    send(&mut l, &mut r, 1, 10)?;
+    let media: usize = drain(&mut l).iter().map(|r| r.size).sum();
+    let after_media = l.rtc.bwe().bytes_registered();
+    assert_eq!(after_media - before, media as u64);
+    let padding = padding_sent(&mut l, &mut r, &[3000])?;
+    assert_eq!(l.rtc.bwe().bytes_registered() - after_media, padding as u64);
+    Ok(())
+}

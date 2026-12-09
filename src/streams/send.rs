@@ -1066,9 +1066,10 @@ impl StreamTx {
         #[allow(clippy::unnecessary_operation)]
         'outer: {
             if !self.ssrc.is_probe() && self.padding > MIN_SPURIOUS_PADDING_SIZE {
-                // Find a historic packet that is smaller than this max size. The max size
-                // is a headroom since we can accept slightly larger padding than asked for.
-                let max_size = (self.padding * 2).min(self.mtu_warn - MAX_RTP_OVERHEAD);
+                // Find a historic packet no larger than what is left to pad (Ilimo P1-84):
+                // with twice that as headroom, a probe asked 20 ms at a time went out at
+                // 1.7 times its aim.
+                let max_size = self.padding.min(self.mtu_warn - MAX_RTP_OVERHEAD);
 
                 let Some(pkt) = self.rtx_cache.get_cached_packet_smaller_than(max_size) else {
                     // Couldn't find spurious packet, try a blank packet instead.
@@ -1078,8 +1079,7 @@ impl StreamTx {
                 let orig_seq_no = pkt.seq_no;
                 let seq_no = self.seq_no_rtx.inc();
 
-                self.padding = self.padding.saturating_sub(pkt.payload.len());
-
+                // Charged as it leaves, by the session (`charge_padding`).
                 return Some(NextPacket {
                     kind: NextPacketKind::Resend(orig_seq_no),
                     seq_no,
@@ -1104,13 +1104,7 @@ impl StreamTx {
             .clamp(SRTP_BLOCK_SIZE, MAX_BLANK_PADDING_PAYLOAD_SIZE);
         assert!(len <= 255); // should fit in a byte
 
-        let charged_len = if self.ssrc.is_probe() {
-            len.div_ceil(SRTP_BLOCK_SIZE) * SRTP_BLOCK_SIZE
-        } else {
-            len
-        };
-        self.padding = self.padding.saturating_sub(charged_len);
-
+        // Charged as it leaves, by the session (`charge_padding`).
         Some(NextPacket {
             kind: NextPacketKind::Blank(len as u8),
             seq_no,
@@ -1451,6 +1445,14 @@ impl StreamTx {
         self.padding_enabled()
     }
 
+    /// Charges a padding packet at its size as it leaves, headers and SRTP tag
+    /// included, as the transport-wide feedback counts it (Ilimo P1-84). It
+    /// was charged at its payload, and padding went out at up to 1.7 times
+    /// what was asked.
+    pub(crate) fn charge_padding(&mut self, sent: usize) {
+        self.padding = self.padding.saturating_sub(sent);
+    }
+
     pub(crate) fn generate_padding(&mut self, padding: usize) {
         if !self.padding_enabled() {
             return;
@@ -1776,6 +1778,9 @@ mod test {
         assert!(first.header.has_padding);
         assert_eq!(first.header.ext_vals.abs_send_time, Some(now));
         assert_eq!(*first.seq_no, 65_535);
+        // The session charges a padding packet as it leaves (Ilimo P1-84);
+        // charged here at its payload, one byte is left to pad.
+        sender.charge_padding(first.payload_size);
         let second = sender
             .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
             .unwrap();
@@ -1783,6 +1788,7 @@ mod test {
         assert_eq!(second.header.sequence_number, 0);
         assert_eq!(second.header.ext_vals.transport_cc, Some(0));
         assert_eq!(second.payload_size, SRTP_BLOCK_SIZE);
+        sender.charge_padding(second.payload_size);
         assert_eq!(buf.len(), second.header.header_len + second.payload_size);
         assert!(
             RtpHeader::unpad_payload(&buf[second.header.header_len..])

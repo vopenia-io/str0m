@@ -134,6 +134,8 @@ pub(crate) struct Session {
     // Total RTP payload bytes for media, including retransmissions.
     media_bytes_rx: u64,
     media_bytes_tx: u64,
+    /// Bytes registered for the transport-wide feedback, as they left.
+    twcc_bytes_registered: u64,
 
     pub ice_lite: bool,
 
@@ -244,6 +246,7 @@ impl Session {
             pending_packet: None,
             media_bytes_rx: 0,
             media_bytes_tx: 0,
+            twcc_bytes_registered: 0,
             ice_lite: config.ice_lite,
             media_events: false,
             rtp_mode: config.rtp_mode,
@@ -1335,6 +1338,11 @@ impl Session {
             // from small packets counted for almost nothing (Ilimo P1-52).
             self.twcc_tx_register
                 .register_seq(packet_id, now, protected.len());
+            self.twcc_bytes_registered += protected.len() as u64;
+        }
+
+        if is_padding {
+            stream.charge_padding(protected.len());
         }
 
         // Update BWE subsystem
@@ -1464,6 +1472,10 @@ impl Session {
 
     pub fn set_probe_cluster(&mut self, cluster: Option<u64>) {
         self.probe_cluster = cluster.map(TwccClusterId::from);
+    }
+
+    pub fn twcc_bytes_registered(&self) -> u64 {
+        self.twcc_bytes_registered
     }
 
     pub fn last_twcc_seq_sent(&self) -> Option<u64> {
