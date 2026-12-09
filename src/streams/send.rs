@@ -72,6 +72,42 @@ pub struct ResendLimit {
     pub space_first_resend: bool,
 }
 
+/// What the NACKs of a stream asked for and got, counted since it was created
+/// (ilimo P1-85): to tell a resend of a packet only late, which reordering
+/// makes a receiver NACK, from one of a packet lost.
+///
+/// Each packet a NACK names counts once in `nacked`, then in `not_cached`, or
+/// by what the transport-wide feedback said of its first send when the NACK
+/// came: `received`, `lost`, `not_covered` (no feedback about it yet), or
+/// `unknown` (sent without a transport-wide number, or its record gone).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NackCounters {
+    /// Packets NACKed.
+    pub nacked: u64,
+    /// NACKed packets no longer in the RTX cache.
+    pub not_cached: u64,
+    /// NACKed packets the transport-wide feedback had reported received.
+    pub received: u64,
+    /// NACKed packets the transport-wide feedback had reported lost.
+    pub lost: u64,
+    /// NACKed packets no transport-wide feedback had covered yet.
+    pub not_covered: u64,
+    /// NACKed packets whose transport-wide state is unknown.
+    pub unknown: u64,
+    /// NACKs refused under the [`ResendLimit`]: resent too many times.
+    pub refused_too_many: u64,
+    /// NACKs refused under the [`ResendLimit`]: last sent too recently.
+    pub refused_too_soon: u64,
+    /// Queued resends dropped because the RTX ratio went over its cap.
+    pub purged_by_cap: u64,
+    /// Bytes resent on NACK (payloads).
+    pub rtx_bytes: u64,
+}
+
+/// How many NACKed packets wait for the transport-wide state of their first
+/// send, at most; more count as `unknown`.
+const NACKED_TWCC_MAX: usize = 1024;
+
 /// What a NACK of one packet got under a [`ResendLimit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResendAdmission {
@@ -253,6 +289,13 @@ pub struct StreamTx {
 
     /// The limit on resends of one packet, none by default.
     resend_limit: Option<ResendLimit>,
+
+    /// What NACKs asked for and got (ilimo P1-85).
+    nack_counters: NackCounters,
+
+    /// The transport-wide numbers of the packets NACKed since the session
+    /// last read them, for it to tell what its feedback said of them.
+    nacked_twcc: Vec<u64>,
 
     /// The last round trip a reception report of the main SSRC gave. A
     /// report that cannot give one (no sender report seen, or the RTX
@@ -453,6 +496,8 @@ impl StreamTx {
             rtx_cache: RtxCache::new(DEFAULT_RTX_CACHE_PACKETS, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             resend_limit: None,
+            nack_counters: NackCounters::default(),
+            nacked_twcc: Vec::new(),
             resend_rtt: None,
             twcc_rtt: None,
             last_sender_report: already_happened(),
@@ -833,8 +878,10 @@ impl StreamTx {
         }
 
         // TWCC might not be enabled for this m-line.
+        let mut sent_twcc = None;
         if let Some(twcc) = twcc {
             header.ext_vals.transport_cc = Some(*twcc as u16);
+            sent_twcc = Some(*twcc);
             *twcc += 1;
         }
 
@@ -933,7 +980,7 @@ impl StreamTx {
                 .pop(now)
                 .expect("head of send_queue to be there");
             if pkt.nackable {
-                self.rtx_cache.cache_sent_packet(pkt, now);
+                self.rtx_cache.cache_sent_packet(pkt, now, sent_twcc);
             }
         }
 
@@ -987,6 +1034,7 @@ impl StreamTx {
 
             // If we hit the cap, stop doing resends by clearing those we have queued.
             if ratio > ratio_cap {
+                self.nack_counters.purged_by_cap += self.resends.len() as u64;
                 self.resends.clear();
                 return None;
             }
@@ -1014,6 +1062,7 @@ impl StreamTx {
         let pkt = self.rtx_cache.get_cached_packet_by_seq_no(seq_no).unwrap();
 
         let len = pkt.payload.len() as u64;
+        self.nack_counters.rtx_bytes += len;
         self.stats.update_packet_counts(len, true);
         if let Some(h) = &mut self.stats.bytes_retransmitted {
             h.push(now, len);
@@ -1180,6 +1229,25 @@ impl StreamTx {
         }
     }
 
+    /// What the NACKs of this stream asked for and got so far (ilimo P1-85).
+    pub fn nack_counters(&self) -> NackCounters {
+        self.nack_counters
+    }
+
+    /// Counts the packets NACKed since the last call by what `state` says of
+    /// their first send: `Some(true)` reported received, `Some(false)`
+    /// reported lost, `None` not covered yet.
+    pub(crate) fn classify_nacked(&mut self, state: impl Fn(u64) -> Option<Option<bool>>) {
+        for twcc in self.nacked_twcc.drain(..) {
+            match state(twcc) {
+                Some(Some(true)) => self.nack_counters.received += 1,
+                Some(Some(false)) => self.nack_counters.lost += 1,
+                Some(None) => self.nack_counters.not_covered += 1,
+                None => self.nack_counters.unknown += 1,
+            }
+        }
+    }
+
     pub(crate) fn handle_nack(
         &mut self,
         entries: impl Iterator<Item = NackEntry>,
@@ -1199,7 +1267,10 @@ impl StreamTx {
             None => "none",
         };
         for seq_no in iter {
+            self.nack_counters.nacked += 1;
+            let twcc = self.rtx_cache.twcc_of(seq_no);
             let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
+                self.nack_counters.not_cached += 1;
                 // Packet was not available in RTX cache, it has probably expired.
                 debug!(
                     target: "str0m::rtx",
@@ -1211,6 +1282,12 @@ impl StreamTx {
                 continue;
             };
             let payload_size = packet.payload.len();
+            match twcc {
+                Some(twcc) if self.nacked_twcc.len() < NACKED_TWCC_MAX => {
+                    self.nacked_twcc.push(twcc);
+                }
+                _ => self.nack_counters.unknown += 1,
+            }
 
             if let Some(limit) = &self.resend_limit {
                 let (admission, rank) = self.rtx_cache.admit(seq_no, now, limit, rtt);
@@ -1230,6 +1307,11 @@ impl StreamTx {
                     rtt_source = source,
                     "resend on nack"
                 );
+                match admission {
+                    ResendAdmission::Accepted => {}
+                    ResendAdmission::TooMany => self.nack_counters.refused_too_many += 1,
+                    ResendAdmission::TooSoon => self.nack_counters.refused_too_soon += 1,
+                }
                 if admission != ResendAdmission::Accepted {
                     // Resent recently enough, or often enough.
                     self.stats.increase_resends_refused();
@@ -1894,6 +1976,55 @@ mod test {
         );
     }
 
+    /// ilimo P1-85: each packet a NACK names counts once, as not cached or by
+    /// what the transport-wide feedback said of its first send; a resend counts
+    /// its bytes. No limit is set: every cached packet is resent, as before.
+    #[test]
+    fn nacked_packets_count_by_the_transport_wide_state_of_their_first_send() {
+        let now = Instant::now();
+        let mut stream = stream();
+        for seq_no in 0..4 {
+            stream
+                .rtx_cache
+                .cache_sent_packet(sent_packet(seq_no, now), now, Some(100 + seq_no));
+        }
+        let nack = [
+            NackEntry { pid: 0, blp: 0b111 },
+            NackEntry { pid: 10, blp: 0 },
+        ];
+        stream.handle_nack(nack.into_iter(), now);
+        stream.classify_nacked(|twcc| match twcc {
+            100 => Some(Some(true)),
+            101 => Some(Some(false)),
+            102 => Some(None),
+            _ => None,
+        });
+        let counters = stream.nack_counters();
+        assert_eq!(
+            counters,
+            NackCounters {
+                nacked: 5,
+                not_cached: 1,
+                received: 1,
+                lost: 1,
+                not_covered: 1,
+                unknown: 1,
+                ..NackCounters::default()
+            }
+        );
+        assert_eq!(
+            stream.resends.len(),
+            4,
+            "every cached packet is still resent"
+        );
+        while stream.poll_packet_resend(now).is_some() {}
+        assert_eq!(
+            stream.nack_counters().rtx_bytes,
+            4 * 8,
+            "four payloads of 8 bytes"
+        );
+    }
+
     /// 40 Mbit/s of 1200-byte packets: one every 240 µs.
     const PACKET_SPACING_40_MBPS: Duration = Duration::from_micros(240);
 
@@ -1916,7 +2047,7 @@ mod test {
             let at = start + PACKET_SPACING_40_MBPS * seq_no as u32;
             stream
                 .rtx_cache
-                .cache_sent_packet(sent_packet(seq_no, at), at);
+                .cache_sent_packet(sent_packet(seq_no, at), at, None);
         }
     }
 

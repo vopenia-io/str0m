@@ -1233,6 +1233,24 @@ impl TwccSendRegister {
     ///
     /// Returns iterator over [`TwccSendRecord`]s included in the given [`Twcc`]
     /// except for ones that was already acked and returned before.
+    /// What the feedback said of the packet sent with transport-wide number
+    /// `seq` (ilimo P1-85): `Some(Some(true))` received, `Some(Some(false))`
+    /// lost, `Some(None)` not covered yet, `None` no record of it.
+    pub(crate) fn nack_state(&self, seq: u64) -> Option<Option<bool>> {
+        let first = *self.queue.front()?.packet_id.seq();
+        let index = usize::try_from(seq.checked_sub(first)?).ok()?;
+        let record = self.queue.get(index)?;
+        if *record.packet_id.seq() != seq {
+            return None;
+        }
+        Some(
+            record
+                .recv_report
+                .as_ref()
+                .map(|report| report.remote_recv_time.is_some()),
+        )
+    }
+
     /// The sequence number of the last packet registered, if any.
     pub fn last_registered(&self) -> Option<u64> {
         (!self.queue.is_empty()).then_some(*self.last_registered)
@@ -1525,6 +1543,33 @@ mod test {
     use std::time::Duration;
 
     use super::*;
+
+    /// ilimo P1-85: what the feedback said of a packet, by its number.
+    #[test]
+    fn nack_state_tells_received_lost_and_not_covered() {
+        let now = Instant::now();
+        let mut register = TwccSendRegister::new(10);
+        register.queue.push_back(TwccSendRecord::test_new(
+            TwccPacketId::new(5),
+            now,
+            100,
+            now,
+            Some(now),
+        ));
+        register.queue.push_back(TwccSendRecord::test_new(
+            TwccPacketId::new(6),
+            now,
+            100,
+            now,
+            None,
+        ));
+        register.register_seq(TwccPacketId::new(7), now, 100);
+        assert_eq!(register.nack_state(5), Some(Some(true)));
+        assert_eq!(register.nack_state(6), Some(Some(false)));
+        assert_eq!(register.nack_state(7), Some(None));
+        assert_eq!(register.nack_state(4), None, "before the first record");
+        assert_eq!(register.nack_state(8), None, "not sent");
+    }
 
     use Delta::*;
     use PacketChunk::*;

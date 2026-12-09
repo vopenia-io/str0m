@@ -1055,6 +1055,13 @@ impl Session {
             }
         }
 
+        // What the transport-wide feedback said of the packets NACKed above
+        // (ilimo P1-85).
+        let register = &self.twcc_tx_register;
+        for stream in self.streams.streams_tx() {
+            stream.classify_nacked(|seq| register.nack_state(seq));
+        }
+
         // Not in the above if due to lifetime issues, still okay because the method
         // doesn't do anything when BWE isn't configured.
         if need_configure_pacer {

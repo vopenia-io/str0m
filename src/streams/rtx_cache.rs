@@ -19,6 +19,8 @@ struct Cached {
     last_sent: Instant,
     /// How many NACKs were answered for it.
     resends: u8,
+    /// Its transport-wide sequence number, when it was sent with one.
+    twcc: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -55,7 +57,7 @@ impl RtxCache {
             .set_max_age(self.min_age.max(rtt.saturating_mul(3)));
     }
 
-    pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant) {
+    pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant, twcc: Option<u64>) {
         assert!(packet.nackable);
         let seq_no = packet.seq_no;
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
@@ -63,10 +65,18 @@ impl RtxCache {
             packet,
             last_sent: now,
             resends: 0,
+            twcc,
         };
         self.packet_by_seq_no.push(*seq_no, now, cached);
         self.seq_no_by_quantized_size[quantized_size] = seq_no;
         self.remove_old_packets(now);
+    }
+
+    /// The transport-wide sequence number `seq_no` was first sent with.
+    pub fn twcc_of(&self, seq_no: SeqNo) -> Option<u64> {
+        self.packet_by_seq_no
+            .get(*seq_no)
+            .and_then(|cached| cached.twcc)
     }
 
     pub fn last_cached_seq_no(&self) -> Option<SeqNo> {
@@ -174,7 +184,7 @@ mod test {
     fn rtx_cache_0_sized() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(0, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 10), after(now, 10));
+        rtx_cache.cache_sent_packet(packet(now, 1, 10), after(now, 10), None);
         assert_eq!(
             Some(&mut packet(now, 1, 10)),
             rtx_cache.get_cached_packet_by_seq_no(1.into())
@@ -189,7 +199,7 @@ mod test {
     fn rtx_cache_0_duration() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(10, Duration::from_secs(0));
-        rtx_cache.cache_sent_packet(packet(now, 1, 10), after(now, 10));
+        rtx_cache.cache_sent_packet(packet(now, 1, 10), after(now, 10), None);
         assert_eq!(None, rtx_cache.get_cached_packet_by_seq_no(1.into()));
         assert_eq!(None, rtx_cache.get_cached_packet_smaller_than(1000));
     }
@@ -198,7 +208,7 @@ mod test {
     fn rtx_cache_1_sized() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(1, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 10), after(now, 10));
+        rtx_cache.cache_sent_packet(packet(now, 1, 10), after(now, 10), None);
         assert_eq!(
             Some(&mut packet(now, 1, 10)),
             rtx_cache.get_cached_packet_by_seq_no(1.into())
@@ -212,7 +222,7 @@ mod test {
             rtx_cache.get_cached_packet_smaller_than(25)
         );
         assert_eq!(None, rtx_cache.get_cached_packet_smaller_than(24));
-        rtx_cache.cache_sent_packet(packet(now, 2, 20), after(now, 20));
+        rtx_cache.cache_sent_packet(packet(now, 2, 20), after(now, 20), None);
         assert_eq!(
             Some(&mut packet(now, 2, 20)),
             rtx_cache.get_cached_packet_by_seq_no(2.into())
@@ -228,7 +238,7 @@ mod test {
             let seq_no = 201 - i;
             let pkt = packet(now, seq_no, (201 - i) * 10);
             let now = after(now, i * 10);
-            rtx_cache.cache_sent_packet(pkt, now);
+            rtx_cache.cache_sent_packet(pkt, now, None);
         }
 
         assert_eq!(
@@ -245,7 +255,7 @@ mod test {
     fn a_nack_soon_after_the_first_send_is_not_answered() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
         assert!(!rtx_cache.admit_resend(1.into(), after(now, 99), &LIMIT, None));
         assert!(rtx_cache.admit_resend(1.into(), after(now, 100), &LIMIT, None));
     }
@@ -254,7 +264,7 @@ mod test {
     fn resends_are_spaced_and_counted() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
         assert!(rtx_cache.admit_resend(1.into(), after(now, 150), &LIMIT, None));
         // A NACK repeated before the resend could arrive.
         assert!(!rtx_cache.admit_resend(1.into(), after(now, 200), &LIMIT, None));
@@ -268,7 +278,7 @@ mod test {
     fn a_short_round_trip_spaces_resends_by_two_of_it() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
         let rtt = Some(Duration::from_millis(20));
         assert!(!rtx_cache.admit_resend(1.into(), after(now, 39), &LIMIT, rtt));
         assert!(rtx_cache.admit_resend(1.into(), after(now, 40), &LIMIT, rtt));
@@ -281,7 +291,7 @@ mod test {
     fn a_limit_per_round_trip_spaces_by_half_of_it_up_to_ten_times() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
         let limit = ResendLimit::PER_ROUND_TRIP;
         let rtt = Some(Duration::from_millis(40));
         assert!(!rtx_cache.admit_resend(1.into(), after(now, 19), &limit, rtt));
@@ -311,7 +321,7 @@ mod test {
     fn a_robot_nacking_again_before_the_resend_could_come_back_is_refused() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
         let rtt = Some(Duration::from_millis(200));
         let limit = SPACED_RESENDS;
         assert_eq!(
@@ -348,7 +358,7 @@ mod test {
         ] {
             let now = Instant::now();
             let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-            rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+            rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
             assert!(rtx_cache.admit_resend(1.into(), after(now, 5), &limit, rtt));
             assert_eq!(
                 rtx_cache.admit(1.into(), after(now, 5 + again), &limit, rtt),
@@ -365,7 +375,7 @@ mod test {
     fn with_no_round_trip_the_first_nack_is_answered_and_the_next_ones_25_ms_apart() {
         let now = Instant::now();
         let mut rtx_cache = RtxCache::new(100, Duration::from_secs(3));
-        rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+        rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
         let limit = SPACED_RESENDS;
         assert_eq!(
             rtx_cache.admit(1.into(), after(now, 1), &limit, None),
@@ -411,7 +421,7 @@ mod test {
             let spacing = limit.spacing(rtt);
             let now = Instant::now();
             let mut rtx_cache = RtxCache::new(100, Duration::from_secs(30));
-            rtx_cache.cache_sent_packet(packet(now, 1, 0), now);
+            rtx_cache.cache_sent_packet(packet(now, 1, 0), now, None);
             let mut last_sent = now;
             let mut resends = 0;
             let mut at = now;
@@ -440,7 +450,7 @@ mod test {
             let seq_no = i;
             let pkt = packet(now, seq_no, i * 10);
             let now = after(now, i * 10);
-            rtx_cache.cache_sent_packet(pkt, now);
+            rtx_cache.cache_sent_packet(pkt, now, None);
         }
 
         assert_eq!(None, rtx_cache.get_cached_packet_by_seq_no(99.into()));
