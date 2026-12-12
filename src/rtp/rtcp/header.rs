@@ -52,6 +52,13 @@ impl RtcpHeader {
                         // TODO
                         0
                     }
+                    TransportType::Tmmbr | TransportType::Tmmbn => {
+                        // [ssrc_sender, ssrc_media_source, fci, fci, ...]
+                        let fci_length = self.length_words() * 4 - LEN_HEADER - 2 * 4;
+
+                        // each fci is two words: [ssrc, exp|mantissa|overhead]
+                        fci_length / 8
+                    }
                 }
             }
             RtcpType::PayloadSpecificFeedback => {

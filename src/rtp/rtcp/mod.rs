@@ -47,6 +47,9 @@ mod remb;
 pub use psfbapp::AppSpecificFeedback;
 pub use remb::Remb;
 
+mod tmmbr;
+pub use tmmbr::Tmmbr;
+
 use super::SeqNo;
 use super::Ssrc;
 use super::extend_u16;
@@ -90,6 +93,9 @@ pub enum Rtcp {
     Twcc(Twcc),
     /// Receiver Estimated Maximum Bitrate. Feedback to the sender about the maximum bitrate.
     Remb(Remb),
+    /// Temporary Maximum Media Stream Bit Rate Request (RFC 5104): the most
+    /// the sender of one stream may send on it.
+    Tmmbr(Tmmbr),
     /// Application-specific Payload-Specific Feedback (FMT=15, PT=206) that is not REMB.
     /// Used for application-specific PSFB feedback (RFC 4585 Section 6.4).
     AppSpecificFeedback(AppSpecificFeedback),
@@ -298,6 +304,7 @@ impl Rtcp {
             Rtcp::Fir(v) => v.reports.is_full(),
             Rtcp::Twcc(_) => true,
             Rtcp::Remb(_) => true,
+            Rtcp::Tmmbr(_) => true,
             Rtcp::AppSpecificFeedback(_) => true,
         }
     }
@@ -326,6 +333,8 @@ impl Rtcp {
             Rtcp::Twcc(_) => false,
             // A REMB report is never empty.
             Rtcp::Remb(_) => false,
+            // A TMMBR report is never empty.
+            Rtcp::Tmmbr(_) => false,
             // An AppSpecificFeedback report is never empty.
             Rtcp::AppSpecificFeedback(_) => false,
         }
@@ -405,6 +414,7 @@ impl Rtcp {
             Fir(_) => 5,
             Twcc(_) => 6,
             Remb(_) => 7,
+            Tmmbr(_) => 9,
             AppSpecificFeedback(_) => 8,
             ExtendedReport(_) => 10,
 
@@ -427,6 +437,7 @@ impl RtcpPacket for Rtcp {
             Rtcp::Fir(v) => v.header(),
             Rtcp::Twcc(v) => v.header(),
             Rtcp::Remb(v) => v.header(),
+            Rtcp::Tmmbr(v) => v.header(),
             Rtcp::AppSpecificFeedback(v) => v.header(),
         }
     }
@@ -443,6 +454,7 @@ impl RtcpPacket for Rtcp {
             Rtcp::Fir(v) => v.length_words(),
             Rtcp::Twcc(v) => v.length_words(),
             Rtcp::Remb(v) => v.length_words(),
+            Rtcp::Tmmbr(v) => v.length_words(),
             Rtcp::AppSpecificFeedback(v) => v.length_words(),
         }
     }
@@ -459,6 +471,7 @@ impl RtcpPacket for Rtcp {
             Rtcp::Fir(v) => v.write_to(buf),
             Rtcp::Twcc(v) => v.write_to(buf),
             Rtcp::Remb(v) => v.write_to(buf),
+            Rtcp::Tmmbr(v) => v.write_to(buf),
             Rtcp::AppSpecificFeedback(v) => v.write_to(buf),
         }
     }
@@ -490,6 +503,10 @@ impl<'a> TryFrom<&'a [u8]> for Rtcp {
                 match tlfb {
                     TransportType::Nack => Rtcp::Nack(buf.try_into()?),
                     TransportType::TransportWide => Rtcp::Twcc(buf.try_into()?),
+                    TransportType::Tmmbr => Rtcp::Tmmbr(buf.try_into()?),
+                    // The answer to a TMMBR: known, so that the rest of a
+                    // compound packet is still read, and ignored.
+                    TransportType::Tmmbn => return Err("Ignore TransportType: TMMBN"),
                 }
             }
             RtcpType::PayloadSpecificFeedback => {

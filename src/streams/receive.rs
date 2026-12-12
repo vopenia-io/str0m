@@ -8,7 +8,7 @@ use crate::packet::MAX_RED_RECOVERY_DEPTH;
 use crate::rtp_::MidRid;
 use crate::rtp_::SeqNoWindow;
 use crate::rtp_::{Bitrate, DlrrItem, ExtendedReport, extend_u32};
-use crate::rtp_::{Fir, FirEntry, Frequency, MediaTime, Remb};
+use crate::rtp_::{Fir, FirEntry, Frequency, MediaTime, Remb, Tmmbr};
 use crate::rtp_::{Mid, Pli, Pt, ReceiverReport};
 use crate::rtp_::{ReportBlock, ReportList, Rid, Rrtr, Rtcp};
 use crate::rtp_::{RtcpFb, RtpHeader, SenderInfo, SeqNo};
@@ -97,6 +97,7 @@ pub struct StreamRx {
 
     /// If we have a pending REMB request to send.
     pending_request_remb: Option<Bitrate>,
+    pending_request_tmmbr: Option<Bitrate>,
 
     /// Sequence number of the next FIR.
     fir_seq_no: u8,
@@ -184,6 +185,7 @@ impl StreamRx {
             last_time: None,
             pending_request_keyframe: None,
             pending_request_remb: None,
+            pending_request_tmmbr: None,
             fir_seq_no: 0,
             last_receiver_report: already_happened(),
             stats: StreamRxStats::default(),
@@ -252,6 +254,15 @@ impl StreamRx {
     /// * bitrate Bitrate.
     pub fn request_remb(&mut self, bitrate: Bitrate) {
         self.pending_request_remb = Some(bitrate);
+    }
+
+    /// Request a temporary maximum bitrate (TMMBR, RFC 5104) for this
+    /// incoming stream, sent with the next RTCP.
+    ///
+    /// * bitrate Bitrate. A zero bitrate is not a release: a receiver
+    ///   ignores it. Ask a bitrate over what the sender wants instead.
+    pub fn request_tmmbr(&mut self, bitrate: Bitrate) {
+        self.pending_request_tmmbr = Some(bitrate);
     }
 
     /// Set how this stream NACKs a missing packet, see [`NackPolicy`].
@@ -707,6 +718,24 @@ impl StreamRx {
         }))
     }
 
+    pub(crate) fn maybe_create_tmmbr_request(
+        &mut self,
+        sender_ssrc: Ssrc,
+        feedback: &mut VecDeque<Rtcp>,
+    ) {
+        let Some(bitrate) = self.pending_request_tmmbr.take() else {
+            return;
+        };
+
+        feedback.push_back(Rtcp::Tmmbr(Tmmbr {
+            sender_ssrc,
+            ssrc: self.ssrc,
+            bitrate: bitrate.as_u64(),
+            // IPv4, UDP and RTP headers.
+            overhead: 40,
+        }))
+    }
+
     fn next_fir_seq_no(&mut self) -> u8 {
         let x = self.fir_seq_no;
         self.fir_seq_no = self.fir_seq_no.wrapping_add(1);
@@ -922,6 +951,7 @@ impl StreamRx {
         self.fir_seq_no = 0;
         self.pending_request_keyframe = None;
         self.pending_request_remb = None;
+        self.pending_request_tmmbr = None;
         self.reset_roc = None;
 
         // Note: We don't reset the RTX register here, as the RTX SSRC is managed separately

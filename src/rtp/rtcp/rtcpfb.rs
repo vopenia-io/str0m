@@ -73,6 +73,8 @@ impl RtcpFb {
                 Rtcp::Remb(v) => {
                     q.push(RtcpFb::Remb(v));
                 }
+                // A request to this side's sender: not acted on.
+                Rtcp::Tmmbr(_) => {}
                 Rtcp::AppSpecificFeedback(v) => {
                     q.push(RtcpFb::AppSpecificFeedback(v));
                 }
